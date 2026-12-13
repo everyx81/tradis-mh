@@ -362,6 +362,8 @@ class ScheduleEditDialog(QDialog):
 
         self.date_edit = WheelDateEdit(QDate(dt_obj.year, dt_obj.month, dt_obj.day))
         self.date_edit.setCalendarPopup(True)
+        from .calendar_popup import apply_popup_calendar_style
+        apply_popup_calendar_style(self.date_edit)
         self.date_edit.setToolTip("마우스 휠: 1일 단위 조정")
         time_layout.addWidget(QLabel("날짜:"), 2, 0)
         time_layout.addWidget(self.date_edit, 2, 1)

@@ -5,7 +5,9 @@ REPORT 탭 - 일일 보고서 생성 패널 (실시간 미리보기 + 메일 발
 """
 
 import os
+import re
 import sys
+from html import escape as _html_escape
 from datetime import datetime
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
@@ -21,6 +23,7 @@ from PyQt6.QtGui import QIcon
 from .claude_theme import C as CT
 from .claude_icons import pixmap
 from .dialogs import JarvisMessageBox
+from .calendar_popup import apply_popup_calendar_style, icon_file
 
 
 class ReportPanel(QWidget):
@@ -36,7 +39,7 @@ class ReportPanel(QWidget):
         self.update_timer.setSingleShot(True)
         self.update_timer.timeout.connect(self._delayed_update)
         self._advances_ready.connect(self._apply_advances_data)
-        self._advances_error.connect(lambda msg: JarvisMessageBox.critical(self, "오류", msg))
+        self._advances_error.connect(self._on_advances_error)
         
         # exe에서도 올바르게 동작하도록 get_run_dir() 사용
         from gui.utils import get_run_dir
@@ -47,23 +50,24 @@ class ReportPanel(QWidget):
         # 메일 발송 주소 기억
         self.last_mail_to = ""
         self.last_mail_cc = ""
-        self._date_checked = False
+        self._date_synced_day = None  # 보고 날짜를 오늘로 맞춘 마지막 날
         
         self.init_ui()
         self._load_data()  # 저장된 데이터 로드
     
     def showEvent(self, event):
-        """패널이 표시될 때 저장된 날짜가 과거이면 현재 날짜로 갱신"""
+        """패널이 표시될 때 보고 날짜를 오늘로 맞춘다 (하루에 한 번).
+
+        프로그램을 며칠씩 켜 두어도 날이 바뀌면 다시 오늘로 맞춘다.
+        같은 날 안에서 사용자가 직접 고른 날짜는 건드리지 않는다.
+        """
         super().showEvent(event)
-        
-        current_date = QDate.currentDate()
-        saved_date = self.date_edit.date()
-        
-        # 최초 표시 시, 저장된 날짜가 오늘과 다르면 오늘 날짜로 갱신 (미래 날짜 포함)
-        if not self._date_checked:
-            if self.date_edit.date() != QDate.currentDate():
-                self.date_edit.setDate(QDate.currentDate())
-            self._date_checked = True
+
+        today = QDate.currentDate()
+        if self._date_synced_day != today:
+            self._date_synced_day = today
+            if self.date_edit.date() != today:
+                self.date_edit.setDate(today)
     
     def init_ui(self):
         """UI 초기화 - 2분할 레이아웃"""
@@ -119,7 +123,10 @@ class ReportPanel(QWidget):
         self.date_edit = QDateEdit()
         self.date_edit.setDate(QDate.currentDate())
         self.date_edit.setCalendarPopup(True)
+        self.date_edit.setDisplayFormat("yyyy-MM-dd")
+        self.date_edit.setMinimumWidth(124)
         self.date_edit.setStyleSheet(self._get_input_style())
+        apply_popup_calendar_style(self.date_edit)
         self.date_edit.dateChanged.connect(self._schedule_update)
         date_row.addWidget(self.date_edit)
 
@@ -202,13 +209,13 @@ class ReportPanel(QWidget):
         adv_header_row.addStretch()
 
         # Google Sheets에서 가져오기 버튼
-        btn_sheets = QPushButton("가져오기")
-        btn_sheets.setToolTip("Google Sheets에서 대납금 목록 가져오기")
-        btn_sheets.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_sheets.setStyleSheet(self._small_btn_css())
-        btn_sheets.setFixedSize(84, 24)
-        btn_sheets.clicked.connect(self._load_advances_from_sheets)
-        adv_header_row.addWidget(btn_sheets)
+        self.btn_sheets = QPushButton("가져오기")
+        self.btn_sheets.setToolTip("Google Sheets에서 대납금 목록 가져오기")
+        self.btn_sheets.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_sheets.setStyleSheet(self._small_btn_css())
+        self.btn_sheets.setFixedSize(96, 24)
+        self.btn_sheets.clicked.connect(self._load_advances_from_sheets)
+        adv_header_row.addWidget(self.btn_sheets)
 
         btn_add_a = QPushButton("+")
         btn_add_a.setToolTip("행 추가")
@@ -359,6 +366,11 @@ class ReportPanel(QWidget):
             QPushButton:pressed {{
                 background-color: {CT['bg_2']};
             }}
+            QPushButton:disabled {{
+                background-color: {CT['bg_2']};
+                border: 1px solid {CT['border_soft']};
+                color: {CT['fg_3']};
+            }}
         """
 
     def _primary_btn_css(self) -> str:
@@ -411,15 +423,15 @@ class ReportPanel(QWidget):
                 border: 1px solid {CT['accent_border']};
             }}
             QDateEdit::drop-down {{
+                subcontrol-origin: padding;
+                subcontrol-position: center right;
                 border: none;
-                width: 22px;
+                width: 24px;
             }}
             QDateEdit::down-arrow {{
-                image: none;
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-top: 5px solid {CT['fg_1']};
-                margin-right: 6px;
+                image: url({icon_file("ChevronDown", CT['fg_1'])});
+                width: 12px;
+                height: 12px;
             }}
         """
 
@@ -427,37 +439,48 @@ class ReportPanel(QWidget):
         spin = QSpinBox()
         spin.setRange(min_val, max_val)
         spin.setSingleStep(step)
+        spin.setGroupSeparatorShown(True)  # 천 단위 쉼표
+        spin.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         spin.setStyleSheet(f"""
             QSpinBox {{
                 background-color: {CT['bg_2']};
                 border: 1px solid {CT['border_soft']};
                 border-radius: 8px;
                 color: {CT['fg_0']};
-                padding: 5px;
+                padding: 5px 26px 5px 5px;
                 min-width: 120px;
             }}
             QSpinBox:focus {{
                 border: 1px solid {CT['accent_border']};
             }}
             QSpinBox::up-button, QSpinBox::down-button {{
+                subcontrol-origin: border;
                 background-color: {CT['bg_3']};
                 border: none;
-                width: 18px;
+                width: 20px;
+            }}
+            QSpinBox::up-button {{
+                subcontrol-position: top right;
+                border-top-right-radius: 7px;
+                margin: 1px 1px 0px 0px;
+            }}
+            QSpinBox::down-button {{
+                subcontrol-position: bottom right;
+                border-bottom-right-radius: 7px;
+                margin: 0px 1px 1px 0px;
             }}
             QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
                 background-color: {CT['bg_4']};
             }}
             QSpinBox::up-arrow {{
-                image: none;
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-bottom: 5px solid {CT['fg_1']};
+                image: url({icon_file("ChevronUp", CT['fg_1'])});
+                width: 9px;
+                height: 9px;
             }}
             QSpinBox::down-arrow {{
-                image: none;
-                border-left: 4px solid transparent;
-                border-right: 4px solid transparent;
-                border-top: 5px solid {CT['fg_1']};
+                image: url({icon_file("ChevronDown", CT['fg_1'])});
+                width: 9px;
+                height: 9px;
             }}
         """)
         spin.valueChanged.connect(self._schedule_update)
@@ -473,7 +496,8 @@ class ReportPanel(QWidget):
         n_cols = len(headers)
         table.setColumnCount(n_cols)
         table.setHorizontalHeaderLabels(headers)
-        table.setMaximumHeight(150)
+        table.verticalHeader().setDefaultSectionSize(28)
+        table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         table.setStyleSheet(f"""
             QTableWidget {{
@@ -507,26 +531,90 @@ class ReportPanel(QWidget):
                 border: 1px solid {CT['border_soft']};
             }}
         """)
-        table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        # 나머지 컬럼은 Fixed
-        for i in range(1, n_cols):
-            table.horizontalHeader().setSectionResizeMode(i, QHeaderView.ResizeMode.Fixed)
-            
-        if n_cols == 5: # BL 번호 포함 (대납금)
-            # 업체명, BL, 금액, 날짜, 확인
-            table.setColumnWidth(1, 100) # BL 번호
-            table.setColumnWidth(2, 80)  # 금액
-            table.setColumnWidth(3, 90)  # 날짜
-            table.setColumnWidth(4, 40)  # 확인
-            
-        else: # 기본 (미수금)
-            # 업체명, 금액, 날짜, 확인
-            table.setColumnWidth(1, 80)
-            table.setColumnWidth(2, 90)
-            table.setColumnWidth(3, 40)
-            
-        table.cellChanged.connect(self._schedule_update)
+        # 업체명은 남는 폭을 채우고, BL·금액·날짜는 내용 길이에 맞춘다 (잘림 방지)
+        header = table.horizontalHeader()
+        header.setMinimumSectionSize(40)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        for i in range(1, n_cols - 1):
+            header.setSectionResizeMode(i, QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(n_cols - 1, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(n_cols - 1, 44)  # 확인
+
+        # 행 수에 맞춰 표 높이를 늘린다 (표 안에서 또 스크롤하지 않게)
+        model = table.model()
+        model.rowsInserted.connect(lambda *_: self._fit_table_height(table))
+        model.rowsRemoved.connect(lambda *_: self._fit_table_height(table))
+        self._fit_table_height(table)
+
+        table.cellChanged.connect(lambda row, col, t=table: self._on_cell_changed(t, row, col))
         return table
+
+    # 표가 한 번에 보여 주는 최소·최대 행 수 (넘으면 표 안에서 스크롤)
+    _TABLE_MIN_ROWS = 3
+    _TABLE_MAX_ROWS = 15
+
+    def _fit_table_height(self, table: QTableWidget):
+        row_h = table.verticalHeader().defaultSectionSize()
+        rows = max(self._TABLE_MIN_ROWS, min(table.rowCount(), self._TABLE_MAX_ROWS))
+        head_h = max(table.horizontalHeader().sizeHint().height(), 26)
+        table.setFixedHeight(head_h + rows * row_h + 2 * table.frameWidth() + 2)
+
+    @staticmethod
+    def _amount_col(table: QTableWidget) -> int:
+        """금액 열 (확인·입금예정일 앞)"""
+        return table.columnCount() - 3
+
+    @staticmethod
+    def _date_col(table: QTableWidget) -> int:
+        """입금예정일 열 (확인 앞)"""
+        return table.columnCount() - 2
+
+    @staticmethod
+    def _parse_amount(text) -> int:
+        try:
+            return int(str(text).replace(',', '').replace(' ', '').replace('원', '') or '0')
+        except ValueError:
+            return 0
+
+    @staticmethod
+    def _format_amount(text) -> str:
+        """금액을 천 단위 쉼표로. 숫자가 아니면 입력 그대로 둔다."""
+        raw = str(text).replace(',', '').replace(' ', '').replace('원', '')
+        if not raw:
+            return ""
+        try:
+            return f"{int(raw):,}"
+        except ValueError:
+            return str(text)
+
+    @staticmethod
+    def _normalize_date(text) -> str:
+        """연·월·일이 다 있는 날짜는 2026-12-31 형식으로 통일. 그 밖의 글자("월말" 등)는 그대로."""
+        raw = str(text).strip()
+        m = re.fullmatch(r'(\d{4})\s*[-./]\s*(\d{1,2})\s*[-./]\s*(\d{1,2})\.?', raw)
+        if not m:
+            m = re.fullmatch(r'(\d{4})(\d{2})(\d{2})', raw)
+        if not m:
+            return raw
+        y, mo, d = (int(g) for g in m.groups())
+        if not QDate.isValid(y, mo, d):
+            return raw
+        return f"{y:04d}-{mo:02d}-{d:02d}"
+
+    def _on_cell_changed(self, table: QTableWidget, row: int, col: int):
+        """셀 입력 직후 금액·날짜 표기를 정돈하고 미리보기를 갱신"""
+        item = table.item(row, col)
+        if item is not None:
+            fixed = None
+            if col == self._amount_col(table):
+                fixed = self._format_amount(item.text())
+            elif col == self._date_col(table):
+                fixed = self._normalize_date(item.text())
+            if fixed is not None and fixed != item.text():
+                table.blockSignals(True)
+                item.setText(fixed)
+                table.blockSignals(False)
+        self._schedule_update()
     
     def _add_row(self, table: QTableWidget, company="", bl_no="", amount="0", date="", confirmed=False, row_index=None):
         row = table.rowCount()
@@ -549,10 +637,13 @@ class ReportPanel(QWidget):
             col_offset = 1
         
         # 금액
-        table.setItem(row, 1 + col_offset, QTableWidgetItem(str(amount)))
+        amount_item = QTableWidgetItem(self._format_amount(amount))
+        amount_item.setTextAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        table.setItem(row, 1 + col_offset, amount_item)
         
         # 입금예정일
-        date_item = QTableWidgetItem(date)
+        date_item = QTableWidgetItem(self._normalize_date(date))
+        date_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
         table.setItem(row, 2 + col_offset, date_item)
         
         # 확인/상태 (CheckBox)
@@ -674,10 +765,7 @@ class ReportPanel(QWidget):
             
             if company_item:
                 company = company_item.text().strip()
-                try:
-                    amount = int(amount_item.text().replace(',', '').replace(' ', '') or '0') if amount_item else 0
-                except ValueError:
-                    amount = 0
+                amount = self._parse_amount(amount_item.text()) if amount_item else 0
                 
                 expected_date = date_item.text().strip() if date_item else ""
                 
@@ -719,10 +807,7 @@ class ReportPanel(QWidget):
                 date_item = self.table_advances.item(row, current_col)
                 current_col += 1 # 확인 체크박스 인덱스로 이동
                 
-                try:
-                    amount = int(amount_item.text().replace(',', '').replace(' ', '') or '0') if amount_item else 0
-                except ValueError:
-                    amount = 0
+                amount = self._parse_amount(amount_item.text()) if amount_item else 0
                     
                 expected_date = date_item.text().strip() if date_item else ""
                 
@@ -735,13 +820,18 @@ class ReportPanel(QWidget):
                         is_confirmed = chk.isChecked()
                 
                 if company:
-                    advances.append({
+                    entry = {
                         'company': company, 
                         'bl_no': bl_no,
                         'amount': amount,
                         'expected_date': expected_date,
                         'is_confirmed': is_confirmed
-                    })
+                    }
+                    # 구글 시트 행 번호 — 저장해 두어야 재시작 뒤에도 보고일자를 기록할 수 있다
+                    row_index = company_item.data(Qt.ItemDataRole.UserRole)
+                    if row_index is not None:
+                        entry['row_index'] = row_index
+                    advances.append(entry)
         
         return {
             'date': f"{qdate.year()}-{qdate.month():02d}-{qdate.day():02d}",
@@ -759,6 +849,8 @@ class ReportPanel(QWidget):
     def _generate_html(self, data: dict) -> str:
         """보고서 HTML 생성 (PDF 스타일 일치)"""
         def fmt(n): return f"{n:,}"
+        # 입력 글자를 본문에 넣기 전 <, &, " 등을 안전한 표기로 바꾼다
+        def esc(s): return _html_escape(str(s if s is not None else ''))
         
         # PDF 색상 및 스타일 상수
         COLOR_PRIMARY = "#1f3a58"
@@ -841,9 +933,9 @@ class ReportPanel(QWidget):
                 rows += f"""
                 <tr>
                     <td style="{STYLE_TD_CENTER} {border_style}">{i+1}</td>
-                    <td style="{STYLE_TD} word-break: keep-all; {border_style}">{item['company']}</td>
+                    <td style="{STYLE_TD} word-break: keep-all; {border_style}">{esc(item['company'])}</td>
                     <td style="{STYLE_TD_RIGHT} {border_style}"><span style="white-space:nowrap">{fmt(item['amount'])}원</span></td>
-                    <td style="{STYLE_TD_CENTER} {border_style}"><span style="white-space:nowrap">{item.get('expected_date', '')}</span></td>
+                    <td style="{STYLE_TD_CENTER} {border_style}"><span style="white-space:nowrap">{esc(item.get('expected_date', ''))}</span></td>
                     <td style="{STYLE_TD_CENTER_LAST} {border_style}">{status_char}</td>
                 </tr>"""
 
@@ -888,15 +980,15 @@ class ReportPanel(QWidget):
                 # BL 번호 확인
                 bl_no_td = ""
                 if 'bl_no' in item:
-                    bl_no_td = f'<td style="{STYLE_TD} overflow-wrap: break-word; {border_style}">{item["bl_no"]}</td>'
+                    bl_no_td = f'<td style="{STYLE_TD} overflow-wrap: break-word; {border_style}">{esc(item["bl_no"])}</td>'
 
                 rows += f"""
                 <tr>
                     <td style="{STYLE_TD_CENTER} {border_style}">{i+1}</td>
-                    <td style="{STYLE_TD} word-break: keep-all; {border_style}">{item['company']}</td>
+                    <td style="{STYLE_TD} word-break: keep-all; {border_style}">{esc(item['company'])}</td>
                     {bl_no_td}
                     <td style="{STYLE_TD_RIGHT} {border_style}"><span style="white-space:nowrap">{fmt(item['amount'])}원</span></td>
-                    <td style="{STYLE_TD_CENTER} {border_style}"><span style="white-space:nowrap">{item.get('expected_date', '')}</span></td>
+                    <td style="{STYLE_TD_CENTER} {border_style}"><span style="white-space:nowrap">{esc(item.get('expected_date', ''))}</span></td>
                     <td style="{STYLE_TD_CENTER_LAST} {border_style}">{status_char}</td>
                 </tr>"""
 
@@ -919,11 +1011,11 @@ class ReportPanel(QWidget):
             # 헤더 구성 (BL 포함 시 5열)
             if any('bl_no' in item for item in data['advances']):
                 adv_headers = f"""
-                        <th width="4%" style="{STYLE_TH}">No</th>
+                        <th width="6%" style="{STYLE_TH}">No</th>
                         <th width="15%" style="{STYLE_TH}">업체명</th>
                         <th width="22%" style="{STYLE_TH}">BL 번호</th>
                         <th width="25%" style="{STYLE_TH}">금액</th>
-                        <th width="26%" style="{STYLE_TH}">입금예정일</th>
+                        <th width="24%" style="{STYLE_TH}">입금예정일</th>
                         <th width="8%" style="{STYLE_TH_LAST}">확인</th>
                 """
             else:
@@ -983,7 +1075,7 @@ class ReportPanel(QWidget):
                 <div style="{STYLE_SECTION_TITLE}">
                     <span style="{STYLE_SQUARE}"></span>통관, 인사, 영업 특이사항
                 </div>
-                <div style="{STYLE_ISSUES}" align="left">{data.get('issues', '특이사항 없음').strip() or '특이사항 없음'}</div>
+                <div style="{STYLE_ISSUES}" align="left">{esc((data.get('issues') or '').strip() or '특이사항 없음')}</div>
                 
                 <div style="margin-top: 60px; border-top: 1px solid #aaa; padding-top: 10px; text-align: right; color: #888; font-size: 9pt;">
                     생성일시: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Daily Report
@@ -1058,6 +1150,14 @@ class ReportPanel(QWidget):
     
     def _send_mail(self):
         """메일 발송 (표준 경로 PDF 자동 첨부)"""
+        # 켜 둔 채 날이 바뀐 경우 등 — 오늘이 아닌 날짜로 나가기 전에 한 번 확인
+        if self.date_edit.date() != QDate.currentDate():
+            if not JarvisMessageBox.question(
+                self, "보고 날짜 확인",
+                f"보고 날짜가 오늘이 아닙니다: {self.date_edit.date().toString('yyyy-MM-dd')}\n이 날짜로 발송할까요?"
+            ):
+                return
+
         data = self._get_report_data()
         pdf_path = self._get_pdf_path(data['date'])
         
@@ -1166,6 +1266,7 @@ class ReportPanel(QWidget):
                     return
 
             self.log_signal.emit("[REPORT] Google Sheets 데이터 로딩 중...")
+            self._set_sheets_loading(True)
 
             def _fetch_bg():
                 try:
@@ -1182,8 +1283,18 @@ class ReportPanel(QWidget):
         except Exception as e:
             JarvisMessageBox.critical(self, "오류", f"가져오기 실행 실패:\n{e}")
 
+    def _set_sheets_loading(self, loading: bool):
+        """가져오는 동안 버튼을 잠가 중복 요청을 막는다"""
+        self.btn_sheets.setEnabled(not loading)
+        self.btn_sheets.setText("가져오는 중…" if loading else "가져오기")
+
+    def _on_advances_error(self, msg: str):
+        self._set_sheets_loading(False)
+        JarvisMessageBox.critical(self, "오류", msg)
+
     def _apply_advances_data(self, advances):
         """Google Sheets에서 가져온 대납금 데이터를 UI에 적용 (메인 스레드)"""
+        self._set_sheets_loading(False)
         try:
             if not advances:
                 JarvisMessageBox.information(self, "알림", "Google Sheets에서 가져온 대납금 데이터가 없습니다.")
@@ -1215,7 +1326,10 @@ class ReportPanel(QWidget):
         import threading
 
         # UI에서 row_indices 수집 (메인 스레드)
+        # expected: 행 번호 → (업체명, BL 번호). 가져온 뒤 시트에서 행이 밀렸으면
+        # 엉뚱한 행에 보고일자를 쓰지 않도록 기록 직전에 대조한다.
         row_indices = []
+        expected = {}
         for row in range(self.table_advances.rowCount()):
             company_item = self.table_advances.item(row, 0)
             if not company_item:
@@ -1231,6 +1345,11 @@ class ReportPanel(QWidget):
                 row_index = company_item.data(Qt.ItemDataRole.UserRole)
                 if row_index is not None:
                     row_indices.append(row_index)
+                    bl_item = self.table_advances.item(row, 1) if self.table_advances.columnCount() == 5 else None
+                    expected[row_index] = (
+                        company_item.text().strip(),
+                        bl_item.text().strip() if bl_item else "",
+                    )
 
         if not row_indices:
             self.log_signal.emit("[REPORT] 업데이트할 Sheets 행 없음 (로컬 데이터만 사용됨)")
@@ -1248,8 +1367,13 @@ class ReportPanel(QWidget):
         def _update_bg():
             try:
                 from core.google_sheets import update_report_dates
-                updated = update_report_dates(row_indices, formatted_date)
+                skipped = []
+                updated = update_report_dates(row_indices, formatted_date, expected=expected, skipped=skipped)
                 self.log_signal.emit(f"[REPORT] Sheets 보고일자 업데이트: {updated}건 (행: {row_indices})")
+                if skipped:
+                    self.log_signal.emit(
+                        f"[REPORT] Sheets 행 내용이 달라 보고일자를 쓰지 않은 행: {skipped} — '가져오기'를 다시 해 주세요"
+                    )
             except FileNotFoundError:
                 self.log_signal.emit("[REPORT] Sheets 업데이트 생략 (인증 파일 없음)")
             except Exception as e:
@@ -1300,7 +1424,8 @@ class ReportPanel(QWidget):
         for item in data['advances']:
             status = "[확인]" if item.get('is_confirmed') else "[미확인]"
             date_str = f" ({item.get('expected_date')})" if item.get('expected_date') else ""
-            lines.append(f"  • {item['company']}: {fmt(item['amount'])}원 {date_str} {status}")
+            bl_str = f" [{item['bl_no']}]" if item.get('bl_no') else ""
+            lines.append(f"  • {item['company']}{bl_str}: {fmt(item['amount'])}원 {date_str} {status}")
             total_adv += item['amount']
         if not data['advances']:
             lines.append("  (항목 없음)")
@@ -1340,7 +1465,11 @@ class ReportPanel(QWidget):
     
     def _clear_all(self):
         """통계 정보만 초기화 (테이블 및 날짜 유지) - 사용자 옵션에 따라 달라질 수 있음"""
-        # self.date_edit.setDate(QDate.currentDate()) # 날짜 유지
+        if not JarvisMessageBox.question(
+            self, "초기화",
+            "당일·월 누계 건수와 수수료를 모두 0으로 지울까요?\n(미수금·대납금 표와 특이사항은 그대로 둡니다)"
+        ):
+            return
         self.spin_daily_count.setValue(0)
         self.spin_daily_fee.setValue(0)
         self.spin_monthly_count.setValue(0)

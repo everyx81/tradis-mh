@@ -139,7 +139,9 @@ def update_report_dates(
     report_date: str = None,
     spreadsheet_id: str = None,
     sheet_gid: int = None,
-    credentials_path: str = None
+    credentials_path: str = None,
+    expected: dict = None,
+    skipped: list = None
 ) -> int:
     """
     스프레드시트의 보고일자 열을 업데이트
@@ -150,6 +152,9 @@ def update_report_dates(
         spreadsheet_id: 스프레드시트 ID
         sheet_gid: 시트 GID
         credentials_path: credentials.json 경로
+        expected: {행 번호: (업체명, BL 번호)} — 주어지면 시트의 그 행이 실제로 같은 건인지
+            대조하고, 다르면(가져온 뒤 행이 밀린 경우) 쓰지 않는다.
+        skipped: 대조에서 걸러진 행 번호를 담아 돌려줄 리스트
     
     Returns:
         업데이트된 행 수
@@ -199,6 +204,29 @@ def update_report_dates(
     
     # 유효한 행 번호 필터링 (헤더 제외)
     valid_indices = [r for r in row_indices if isinstance(r, int) and r > 1]
+
+    # 행 대조: 가져올 때와 같은 방식으로 업체명·BL 을 읽어 비교 (BL 이 있으면 BL 우선)
+    if expected:
+        records = sheet.get_all_records()
+        checked = []
+        for r in valid_indices:
+            want = expected.get(r)
+            if want is None:
+                checked.append(r)
+                continue
+            rec = records[r - 2] if 0 <= r - 2 < len(records) else {}
+            company = str(rec.get('업체명', '') or rec.get('회사명', '') or rec.get('company', '')).strip()
+            bl_no = str(rec.get('BL', '') or rec.get('B/L', '') or rec.get('HBL', '') or rec.get('MBL', '') or rec.get('BL NO', '')).strip()
+            want_company, want_bl = want
+            if want_bl and bl_no:
+                same = (want_bl == bl_no)
+            else:
+                same = bool(company) and (want_company == company)
+            if same:
+                checked.append(r)
+            elif skipped is not None:
+                skipped.append(r)
+        valid_indices = checked
     
     # 개별 업데이트 (batch_update를 쓰면 좋지만, 불연속적인 셀 업데이트는 복잡함)
     # 셀 범위 리스트 생성하여 update_cells 사용할 수도 있음

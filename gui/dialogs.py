@@ -1710,6 +1710,7 @@ class GroupCard(GlassFrame):
                             if v not in used_files:
                                 used_files.append(v)
 
+                    _unfound = []  # [(required 인덱스, 금액)] — 아래 매칭이 모두 실패한 비용 항목
                     for item_data in expense_list:
                         if not item_data:
                             continue
@@ -1854,6 +1855,27 @@ class GroupCard(GlassFrame):
                             'found': found,
                             'matched_by_amount': matched_by_amount
                         })
+                        if not found:
+                            _unfound.append((len(required) - 1, parse_amount(
+                                item_data.get("amount", 0) if isinstance(item_data, dict) else 0)))
+
+                    # 남은 입금표 묶음 → 빈 비용 항목 (병합 매핑 3-1단계와 같은 판정)
+                    if _unfound:
+                        from core.validator import match_receipt_bundles
+                        from core.constants import is_merge_excluded_file
+                        from core.utils import parse_renamed_filename
+                        _leftovers = []
+                        for v in docs.values():
+                            if v in used_files or is_merge_excluded_file(v):
+                                continue
+                            _fc = gemini_ocr._get_cached_result(os.path.join(self.directory, v)) or {}
+                            _leftovers.append((v, parse_renamed_filename(v)[2],
+                                               parse_amount(_fc.get('total_amount', 0)),
+                                               _fc.get('supplier_business_no', '')))
+                        for _ri, _files in match_receipt_bundles(_unfound, _leftovers).items():
+                            required[_ri]['found'] = True
+                            required[_ri]['matched_by_amount'] = True
+                            used_files.extend(_files)
             except Exception as e:
                 print(f"캐시 조회 오류: {e}")
         
@@ -5061,8 +5083,13 @@ class SendMailDialog(QDialog):
                 recipients.extend([addr.strip() for addr in cc_addr.split(',') if addr.strip()])
             
             with smtplib.SMTP_SSL(self.smtp_server, self.smtp_port, timeout=20) as server:
-                server.login(self.smtp_user, self.smtp_password)
-                server.sendmail(self.smtp_user, recipients, msg.as_string())
+                # CRAM-MD5 를 피해 PLAIN/LOGIN 으로 로그인 (core.utils.smtp_login 설명 참조)
+                from core.utils import smtp_login
+                smtp_login(server, self.smtp_user, self.smtp_password)
+                refused = server.sendmail(self.smtp_user, recipients, msg.as_string())
+            if refused:
+                # 일부 받는 사람만 거부된 경우 — 발송은 됐지만 누가 빠졌는지 남긴다
+                self._log_to_parent(f"[메일] 일부 수신자 거부: {', '.join(refused)}")
 
             # 보낸메일함에 IMAP 저장
             try:
@@ -5094,6 +5121,19 @@ class SendMailDialog(QDialog):
         except Exception as e:
             self.lbl_status.setText(f"❌ 발송 실패: {str(e)}")
             self.lbl_status.setStyleSheet("color: #fa6863; font-size: 9pt;")
+            # 사유가 창에만 보이고 사라지면 나중에 원인을 볼 수 없다 → 로그 파일에도 기록
+            self._log_to_parent(f"[메일] 발송 실패: {type(e).__name__}: {e}")
+
+    def _log_to_parent(self, text: str):
+        """호출한 화면의 로그 창구(보고 패널 log_signal / 메인 창 emit_log)로 한 줄 남긴다."""
+        try:
+            p = self.parent()
+            if hasattr(p, 'log_signal'):
+                p.log_signal.emit(text)
+            elif hasattr(p, 'emit_log'):
+                p.emit_log(text)
+        except Exception:
+            pass
 
 
 class MailThreadSelectDialog(QDialog):

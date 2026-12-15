@@ -370,3 +370,23 @@ def _parse_default_pattern(filename: str) -> Tuple[Optional[str], Optional[str],
     else:
         doc_type = remaining
     return company, identifier, doc_type, suffix
+
+
+def smtp_login(server, user: str, password: str):
+    """SMTP 로그인 — PLAIN 먼저, 안 되면 LOGIN. CRAM-MD5 는 쓰지 않는다.
+
+    smtplib 의 login() 은 서버가 광고한 방식 중 CRAM-MD5 를 가장 먼저 시도한다.
+    한비로 서버의 CRAM-MD5 가 깨진 응답을 돌려준 날(2026-12-15), 그 실패 뒤에 남은
+    응답 때문에 이후 대화가 한 칸씩 밀려 본문 전송 단계에서 (250, b'flushed') 로
+    발송이 실패했다. 연결은 SSL(465)이라 PLAIN/LOGIN 도 암호화되어 전달된다.
+    """
+    import smtplib
+    server.ehlo_or_helo_if_needed()
+    server.user, server.password = user, password
+    try:
+        return server.auth('PLAIN', server.auth_plain)
+    except smtplib.SMTPAuthenticationError as e:
+        # 비밀번호가 틀린 경우(535)는 방식을 바꿔도 같으므로 그대로 올린다
+        if e.smtp_code == 535:
+            raise
+        return server.auth('LOGIN', server.auth_login)

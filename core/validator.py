@@ -221,6 +221,52 @@ def parse_amount(raw):
         return 0
 
 
+# 입금표 묶음 매칭 대상 서류 종류 (파일명 표준 종류 표기 기준, 정확 일치)
+RECEIPT_BUNDLE_DOC_TYPES = {"입금표", "입금증", "영수증"}
+
+
+def match_receipt_bundles(empty_items, leftovers):
+    """다른 매칭이 모두 끝난 뒤 남은 입금표 묶음을 빈 비용 항목에 배정한다.
+
+    선사가 선임을 계산서 없이 입금표 여러 장으로만 발행하면(SITC: 1,116,832 +
+    3,540,240 = 정산서 선박운임 4,657,072) 파일명에 운임 키워드가 없고 한 장 금액도
+    항목과 맞지 않아 빈칸 + 미분류로 남았다. 아래 조건을 모두 만족할 때만 배정하고,
+    하나라도 어긋나면 배정하지 않는다 (지금 동작 그대로 = 빈칸).
+    - 입금표·입금증·영수증만 대상 (계산서류는 앞 단계 담당)
+    - 같은 공급자 사업자번호(10자리)의 남은 영수증 '전부'의 합 = 항목 금액
+      (부분합은 보지 않는다 — 우연히 맞는 조합·중복 스캔본 차단)
+    - 그 금액의 빈 항목이 하나, 그 합계의 공급자 묶음도 하나
+    - 사업자번호를 못 읽었거나 금액 0인 영수증이 섞이면 묶음 경계를 모르므로 중단
+
+    Args:
+        empty_items: [(key, amount)] — 파일이 끝내 없는 비용 항목 (key 는 호출자 식별용)
+        leftovers: [(filename, doc_type, amount, supplier_business_no)] — 어디에도
+                   배정되지 않은 같은 건 파일
+    Returns:
+        {key: [filename, ...]} — 금액 큰 파일이 대표(첫 번째)
+    """
+    receipts = [f for f in leftovers if f[1] in RECEIPT_BUNDLE_DOC_TYPES]
+    if not receipts or not empty_items:
+        return {}
+    groups = {}
+    for fn, _dt, amt, biz in receipts:
+        biz_n = re.sub(r'\D', '', str(biz or ''))
+        if len(biz_n) != 10 or parse_amount(amt) <= 0:
+            return {}
+        groups.setdefault(biz_n, []).append((fn, parse_amount(amt)))
+    totals = {b: sum(a for _, a in g) for b, g in groups.items()}
+    result = {}
+    for b, g in groups.items():
+        total = totals[b]
+        targets = [k for k, a in empty_items if parse_amount(a) == total]
+        if len(targets) != 1:
+            continue
+        if sum(1 for t in totals.values() if t == total) != 1:
+            continue
+        result[targets[0]] = [fn for fn, _ in sorted(g, key=lambda x: -x[1])]
+    return result
+
+
 # [Bug 8 수정] 양방향 EXPENSE_SYNONYMS 검색
 def build_search_kws(item_name):
     """항목명에서 검색 키워드 생성 (양방향 EXPENSE_SYNONYMS 확장)"""

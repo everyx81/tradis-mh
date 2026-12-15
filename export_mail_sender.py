@@ -371,7 +371,9 @@ class ExportMailSender:
             
             smtp = smtplib.SMTP_SSL(self.config.smtp_server, self.config.smtp_port)
             try:
-                smtp.login(self.config.email, self.config.password)
+                # CRAM-MD5 를 피해 PLAIN/LOGIN 으로 로그인 (core.utils.smtp_login 설명 참조)
+                from core.utils import smtp_login
+                smtp_login(smtp, self.config.email, self.config.password)
                 smtp.send_message(msg, to_addrs=real_recipients)
                 self.log("메일 발송 완료!")
             finally:

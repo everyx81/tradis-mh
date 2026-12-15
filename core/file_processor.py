@@ -2029,6 +2029,35 @@ class AutoRenamer:
                         m[idx]['matched_by_amount'] = True
                         af.append(matching_files[0])
 
+        # ── 3-1단계: 남은 입금표 묶음 → 빈 비용 항목 ──
+        # 선사가 계산서 없이 입금표 여러 장으로만 발행한 선임 (SITC 등). 앞 단계가
+        # 모두 끝난 뒤 빈 항목·남은 파일만 다루므로 기존 배정은 바뀌지 않는다.
+        # 판정은 카드 체크리스트와 같은 함수 (validator.match_receipt_bundles)
+        from core.validator import match_receipt_bundles
+        _empty_items = [(idx, _parse_item_amount(x.get('item_amount', 0)))
+                        for idx, x in enumerate(m)
+                        if x['filename'] == '' and '비용: ' in x['label']
+                        and '포함' not in x['label'] and '(추가)' not in x['label']
+                        and _parse_item_amount(x.get('item_amount', 0)) > 0]
+        if _empty_items:
+            _leftovers = []
+            for f in allp:
+                if f in af or is_merge_excluded_file(f):
+                    continue
+                _leftovers.append((f, parse_renamed_filename(f)[2], _get_file_amount(f),
+                                   (_ocr_cache.get(f) or {}).get('supplier_business_no', '')))
+            _bundles = match_receipt_bundles(_empty_items, _leftovers)
+            # 뒤 항목부터 끼워 넣어 앞 항목 인덱스가 밀리지 않게 한다
+            for idx in sorted(_bundles, reverse=True):
+                _files = _bundles[idx]
+                _name = m[idx]['label'].replace('비용: ', '')
+                m[idx]['filename'] = _files[0]
+                m[idx]['matched_by_amount'] = True
+                af.append(_files[0])
+                for _j, _extra in enumerate(_files[1:], 1):
+                    m.insert(idx + _j, {'label': f'비용: {_name} (추가)', 'filename': _extra, 'item_amount': 0})
+                    af.append(_extra)
+
         # ── 5단계 준비: 요건 증빙서류 요구사항 분석 (등급형) ──
         # 정산서 수수료가 주는 정보량만큼만 검증:
         #  등급1 종류 특정 수수료(식물검역수수료, 요건수수료(전파) 등) → 종류별 체크 항목

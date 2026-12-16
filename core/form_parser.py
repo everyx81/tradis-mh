@@ -422,20 +422,26 @@ def correct_misread_declaration(ai_doc_type, text):
 # ── 서식 제목 직독 서류 종류 확정 ──
 # 1페이지에 서식 제목이 그대로 인쇄되는 문서는 그 제목을 서류 종류로 쓴다.
 # AI 가 실행마다 비슷한 다른 종류(적합성평가확인서 등)로 스냅하는 오분류 차단.
-TITLE_DOC_TYPES = [
-    "전기용품 및 생활용품 세관장확인물품 확인 신청서",
-]
+# 근거: 텍스트 레이어가 있으면 그 원문, 스캔본(글자 정보 없음)이면 AI 가 옮긴 인쇄
+# 제목(doc_title) — 수입세금계산서 판정 검증과 같은 규칙. 스캔본에서는 근거가 없어
+# 전기 서식이 전파 서류 이름(적합성평가확인서)으로 붙던 문제를 막는다.
+def title_doc_type(s):
+    """문자열에 등록된 서식 제목이 있으면 그 서류 종류, 없으면 None."""
+    from .constants import TITLE_DOC_TYPE_KEYS
+    t = ''.join((s or '').split())
+    for key, std in TITLE_DOC_TYPE_KEYS.items():
+        if key in t:
+            return std
+    return None
 
 
-def correct_doc_type_by_title(ai_doc_type, text):
-    """1페이지 텍스트에 등록된 서식 제목이 있으면 그 제목을 서류 종류로 반환.
+def correct_doc_type_by_title(ai_doc_type, text, doc_title=None):
+    """등록된 서식 제목이 있으면 그 서류 종류를 반환.
     제목이 없거나 AI 분류가 이미 일치하면 None (AI 판정 유지)."""
-    if not text:
-        return None
-    t = ''.join(text.split())
-    for title in TITLE_DOC_TYPES:
-        if title.replace(' ', '') in t:
-            return title if title != (ai_doc_type or '') else None
+    t = ''.join((text or '').split())
+    std = title_doc_type(t) if len(t) >= 50 else title_doc_type(doc_title)
+    if std and std != (ai_doc_type or ''):
+        return std
     return None
 
 

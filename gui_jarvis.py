@@ -2405,8 +2405,11 @@ class JarvisGUI(QMainWindow):
         self.emit_log("[상태] 병합 완료. 파일 이동 리스트를 갱신합니다.")
         if hasattr(self, 'file_manager'):
             self.file_manager.refresh_targets()
-        # 병합/폴더 정리 후 카드 + 미분류 목록 재스캔
-        self._debounced_refresh()
+        # 병합/폴더 정리 후 카드 + 미분류 목록 재스캔 — 1초 대기 창구 경유.
+        # 여기서 바로 스캔하면, 같은 순간 파일이 옮겨져 폴더 감시가 1초 뒤 또 스캔을
+        # 불러 같은 결과로 카드가 두 번 다시 그려졌다 (운영 로그 20일 중 5초 내 중복 100회).
+        # 창구를 하나로 모으면 두 요청이 한 번의 스캔으로 합쳐진다. 스캔은 반드시 실행된다.
+        self.trigger_debounced_refresh()
         # 백그라운드 메일 프리페치
         self._prefetch_mail_cache()
 
@@ -2519,7 +2522,9 @@ class JarvisGUI(QMainWindow):
             if action and selected:
                 failed = fm.move_shipping_docs(selected, target_folder, mode=action)
                 fm.refresh_targets()
-                self.emit_log(f"[선적서류] {bl_number} {len(selected) - len(failed or [])}건 이동 완료")
+                moved = getattr(fm, 'last_shipping_moved', len(selected))
+                self.emit_log(f"[선적서류] {bl_number} {moved}건 이동 완료"
+                              + (f" (옮기지 못한 파일 {len(failed)}개)" if failed else ""))
                 # 이동 실패가 있으면 알림 팝업
                 if failed:
                     self.move_failed_signal.emit(failed)

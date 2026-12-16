@@ -376,7 +376,8 @@ class GeminiOCR:
                 result["doc_type_src"] = "text_layer_fix"
 
             # --- 보완: 서식 제목이 문서에 인쇄된 서류는 제목을 그대로 서류 종류로 ---
-            title_fix = correct_doc_type_by_title(result.get("doc_type"), page_text)
+            title_fix = correct_doc_type_by_title(result.get("doc_type"), page_text,
+                                                  result.get("doc_title"))
             if title_fix:
                 print(f"[보완] 서식 제목 직독 교정: {result.get('doc_type')} → {title_fix} "
                       f"({os.path.basename(fp)})")
@@ -719,6 +720,17 @@ class GeminiOCR:
                 if needs_haedo_issuer(result.get('doc_type')):
                     self._revalidate_receipt(fp, filename, result)
 
+            # 서식 제목으로 종류가 정해지는 서류는 제목 근거로 1회 재점검한다 (AI 재호출 없음).
+            # 스캔본이라 전파 서류 이름으로 굳어 있던 전기·생활용품 확인서 캐시를 푼다.
+            # 대상만 본다 — 제목에 등록된 서식 제목이 있거나, 제목 없는 옛 캐시의 요건 서류.
+            if (result and result.get('doc_type_src') != 'manual'
+                    and not entry.get('title_chk')):
+                from .form_parser import title_doc_type
+                if (title_doc_type(result.get('doc_title'))
+                        or (not result.get('doc_title')
+                            and result.get('doc_type') == '적합성평가확인서')):
+                    self._revalidate_title(fp, filename, result)
+
             # 수입세금계산서 판정 캐시는 근거(제목 문구·공급자 번호)로 1회 재점검한다.
             # 해도 발행분은 제자리 교정(AI 재호출 없음), 그 밖은 캐시를 버려 다시 묻는다.
             if (result and result.get('doc_type_src') != 'manual'
@@ -790,6 +802,41 @@ class GeminiOCR:
             except Exception as e:
                 print(f"캐시 재점검 저장 오류: {e}")
         return drop
+
+    def _revalidate_title(self, fp, filename, result):
+        """서식 제목으로 종류가 정해지는 서류의 캐시를 1회 재점검 (result 를 제자리 교정).
+
+        AI 가 옮긴 인쇄 제목(doc_title)에 등록된 서식 제목이 있으면 그 종류로 고정하고,
+        이미 붙은 이름도 종류 교정 흐름(text_layer_fix)으로 맞춰지게 한다.
+        제목이 없는 옛 캐시는 요건 서류일 때만 PDF 글자 정보를 한 번 열어 본다.
+        어느 쪽이든 title_chk 를 각인해 반복 검사를 막는다.
+        """
+        from .form_parser import title_doc_type, _first_page_text
+        fixed = title_doc_type(result.get('doc_title'))
+        if not fixed and not result.get('doc_title') \
+                and result.get('doc_type') == '적합성평가확인서':
+            try:
+                fixed = title_doc_type(_first_page_text(fp) or '')
+            except Exception:
+                fixed = None
+        if fixed:
+            if result.get('doc_type') != fixed:
+                print(f"[보완] 캐시 서식 제목 교정: {result.get('doc_type')} → {fixed} ({filename})")
+            result['doc_type'] = fixed
+            result['doc_type_src'] = 'text_layer_fix'
+            result.pop('name_policy', None)
+        with cache_lock:
+            try:
+                cache = self._load_cache()
+                entry = cache.get(filename)
+                if entry is None:
+                    return
+                if fixed:
+                    entry['result'] = copy.deepcopy(result)
+                entry['title_chk'] = 1
+                self._write_cache()
+            except Exception as e:
+                print(f"캐시 재점검 저장 오류: {e}")
 
     def _revalidate_receipt(self, fp, filename, result):
         """청구서 계열 캐시를 영수증 제목 직독으로 1회 재점검 (result 를 제자리 교정).

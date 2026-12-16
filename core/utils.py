@@ -51,6 +51,13 @@ def normalize_doc_type(raw):
     if no_space in DOC_TYPE_ALIAS:
         return DOC_TYPE_ALIAS[no_space]
 
+    # 3-2차: 서식 제목이 그대로 종류로 들어온 경우 → 고정 이름
+    #        ("전기용품 및 생활용품 세관장확인물품 확인 신청서" → 전기생활용품확인서)
+    from .constants import TITLE_DOC_TYPE_KEYS
+    for key, std in TITLE_DOC_TYPE_KEYS.items():
+        if key in no_space:
+            return std
+
     # 4차: 범용 영수증 제목('Official Receipt', '영수증' 등) → 선박운임계산서
     if is_generic_receipt_title(cleaned):
         return GENERIC_RECEIPT_DOC_TYPE

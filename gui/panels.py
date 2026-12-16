@@ -2202,6 +2202,12 @@ class FileManagerWidget(QWidget):
         # 1차: 정확 포함 매칭
         if bl_upper in text_upper:
             return True
+        # 1-2차: 기호(-, _, 공백 등)만 다른 경우 — NUS-E4250719 ↔ NUSE4250719
+        # 날짜 모양 번호(2026.10.09)가 다른 파일의 날짜에 걸리지 않도록 영문자가 있는 6자 이상만
+        bl_plain = re.sub(r'[^A-Z0-9]', '', bl_upper)
+        if (len(bl_plain) >= 6 and re.search(r'[A-Z]', bl_plain)
+                and bl_plain in re.sub(r'[^A-Z0-9]', '', text_upper)):
+            return True
         # 2차: 괄호 안의 ID를 추출하여 유사 매칭
         paren_ids = re.findall(r'\(([A-Za-z0-9]+)\)', text)
         for pid in paren_ids:
@@ -2212,7 +2218,10 @@ class FileManagerWidget(QWidget):
     def scan_shipping_docs_for_bl(self, bl_number):
         """선적서류폴더에서 BL번호가 포함된 폴더/파일 검색 (실시간 스캔)
 
-        Returns: [(이동대상폴더경로, 매칭유형'folder'|'file')] 또는 빈 리스트
+        Returns: [(이동대상경로, 매칭유형'folder'|'file'|'rootfile')] 또는 빈 리스트
+          folder/file — 이동 대상은 폴더 (그 폴더 전체가 옮겨진다)
+          rootfile    — 선적서류 폴더 바로 아래 낱개 파일. 그 파일 하나만 옮긴다
+                        (폴더 전체 = 선적서류 폴더 자체이므로 폴더는 절대 대상이 아니다)
         """
         shipping_root = getattr(self.archiver, 'export_docs_root', '')
         if not shipping_root or not os.path.exists(shipping_root):
@@ -2245,8 +2254,13 @@ class FileManagerWidget(QWidget):
                 continue
 
             # [안전장치] shipping_root 자체는 절대 이동 대상이 될 수 없음
-            # (root에 있는 파일이 BL과 매칭되어도 root 자체를 이동하면 안 됨)
+            # 바로 아래 낱개 파일은 그 파일 하나만 후보로 올린다 (root 자체는 후보 아님)
             if root_norm.lower() == shipping_root_norm.lower():
+                for f in files:
+                    if self._is_junk_file(f):
+                        continue
+                    if self._bl_match_in_text(bl_upper, f):
+                        results.append((os.path.join(root_dir, f), 'rootfile'))
                 continue
 
             # 폴더명에 BL 포함 (정확 매칭 + 유사 매칭)
@@ -2254,6 +2268,9 @@ class FileManagerWidget(QWidget):
             if root_dir not in seen_folders and self._bl_match_in_text(bl_upper, folder_name):
                 results.append((root_dir, 'folder'))
                 seen_folders.add(root_dir)
+                # 이 폴더 전체가 옮겨지므로 안쪽은 따로 후보로 올리지 않는다
+                # (바깥을 옮긴 뒤 안쪽을 또 옮기려다 "경로를 찾을 수 없습니다" 가 났다)
+                dirs.clear()
                 continue
 
             # 파일명에 BL 포함 → 부모 폴더를 이동 대상으로
@@ -2261,6 +2278,7 @@ class FileManagerWidget(QWidget):
                 if root_dir not in seen_folders and self._bl_match_in_text(bl_upper, f):
                     results.append((root_dir, 'file'))
                     seen_folders.add(root_dir)
+                    dirs.clear()  # 폴더 전체가 옮겨진다 — 안쪽 중복 후보 방지
                     break
 
         results = [(p, t) for p, t in results if os.path.exists(p)]
@@ -2421,54 +2439,113 @@ class FileManagerWidget(QWidget):
                 continue
             safe_matches.append((src_path, match_type))
 
+        moved_count = 0
         for src_path, match_type in safe_matches:
+            name = os.path.basename(src_path)
             try:
-                if mode == "extract":
-                    # 파일만 꺼내기 (기존 extract_files 로직 재사용)
-                    for item in os.listdir(src_path):
-                        item_path = os.path.join(src_path, item)
-                        dest = os.path.join(target_folder, item)
-                        if os.path.exists(dest):
-                            dest = get_unique_filename(dest)
-                        shutil.move(item_path, dest)
-                    # 빈 폴더 삭제
-                    try:
-                        os.rmdir(src_path)
-                        self.emit_log(f" -> [선적서류] 파일 꺼내기 완료 + 빈 폴더 삭제: {os.path.basename(src_path)}")
-                    except OSError:
-                        # 폴더가 비어있지 않으면 삭제하지 않음
-                        self.emit_log(f" -> [선적서류] 파일 꺼내기 완료: {os.path.basename(src_path)} (하위 폴더 남음)")
+                if match_type == 'rootfile':
+                    # 선적서류 폴더 바로 아래 낱개 파일 — 파일 하나만 옮긴다
+                    if not os.path.isfile(src_path):
+                        failed.append((name, "파일을 찾을 수 없음"))
+                        continue
+                    errs = self._move_one(src_path, target_folder)
+                elif mode == "extract":
+                    errs = self._move_items(src_path, target_folder)
+                    self._remove_if_empty(src_path)
                 else:
-                    # 폴더째로 이동
-                    folder_name = os.path.basename(src_path)
-                    dest = os.path.join(target_folder, folder_name)
+                    dest = os.path.join(target_folder, name)
                     if os.path.exists(dest):
                         dest = get_unique_filename(dest)
-                    shutil.move(src_path, dest)
-                    self.emit_log(f" -> [선적서류] 폴더 이동 완료: {folder_name}")
+                    try:
+                        # 폴더째로 한 번에 — 되거나 아예 안 되거나 (반쯤 복사된 상태 없음)
+                        os.rename(src_path, dest)
+                        errs = []
+                    except OSError:
+                        # 안에 열린 파일이 있으면 폴더째 이동이 막힌다 → 하나씩 옮기고
+                        # 열린 파일만 남긴다
+                        os.makedirs(dest, exist_ok=True)
+                        errs = self._move_items(src_path, dest)
+                        self._remove_if_empty(src_path)
+                if errs:
+                    failed.extend(errs)
+                    self.emit_log(f" -> [선적서류] {name}: {len(errs)}개 파일은 옮기지 못함 "
+                                  f"({', '.join(n for n, _ in errs[:5])})")
+                else:
+                    self.emit_log(f" -> [선적서류] 이동 완료: {name}")
+                moved_count += 1
             except Exception as e:
-                # 이동 실패 → 복사로 전환
-                try:
-                    if mode == "extract":
-                        for item in os.listdir(src_path):
-                            item_path = os.path.join(src_path, item)
-                            dest = os.path.join(target_folder, item)
-                            if os.path.exists(dest):
-                                dest = get_unique_filename(dest)
-                            shutil.copy2(item_path, dest)
-                    else:
-                        folder_name = os.path.basename(src_path)
-                        dest = os.path.join(target_folder, folder_name)
-                        if os.path.exists(dest):
-                            dest = get_unique_filename(dest)
-                        shutil.copytree(src_path, dest)
-                    self.emit_log(f" -> [선적서류] 이동 실패 → 복사 완료: {os.path.basename(src_path)} (원본 수동 처리 필요)")
-                    failed.append((os.path.basename(src_path), "이동 실패로 복사함. 원본 파일을 수동으로 처리해 주세요."))
-                except Exception as copy_err:
-                    self.emit_log(f" -> [선적서류 이동/복사 실패] {os.path.basename(src_path)}: {copy_err}")
-                    failed.append((os.path.basename(src_path), f"이동/복사 모두 실패: {copy_err}"))
+                self.emit_log(f" -> [선적서류 이동 실패] {name}: {e}")
+                failed.append((name, f"이동 실패: {e}"))
 
+        self.last_shipping_moved = moved_count
         return failed
+
+    @staticmethod
+    def _is_junk_file(name):
+        """옮기지 않을 파일 — 열린 오피스 문서의 잠금 파일(~$…), 탐색기 부산물"""
+        low = name.lower()
+        return name.startswith('~$') or low in ('thumbs.db', 'desktop.ini')
+
+    def _move_one(self, src, dest_dir):
+        """파일·폴더 하나를 dest_dir 로 옮긴다. 실패한 항목 [(이름, 사유)] 반환.
+
+        다른 프로그램이 열고 있어 옮길 수 없는 파일은 복사해 두고 원본을 남긴다.
+        """
+        name = os.path.basename(src)
+        dest = os.path.join(dest_dir, name)
+        if os.path.exists(dest):
+            dest = get_unique_filename(dest)
+        is_dir = os.path.isdir(src)
+        try:
+            if is_dir:
+                os.rename(src, dest)  # 폴더는 되거나 아예 안 되거나
+            else:
+                shutil.move(src, dest)
+            return []
+        except Exception:
+            pass
+        if is_dir:
+            # 폴더 안 어딘가에 열린 파일 — 안으로 들어가 하나씩
+            try:
+                os.makedirs(dest, exist_ok=True)
+            except OSError as e:
+                return [(name, f"옮기지 못함: {e}")]
+            errs = self._move_items(src, dest)
+            self._remove_if_empty(src)
+            return errs
+        try:
+            if not os.path.exists(dest):
+                shutil.copy2(src, dest)
+            return [(name, "다른 프로그램에서 열려 있어 복사만 했습니다. 원본은 닫은 뒤 직접 지워 주세요.")]
+        except Exception as e:
+            return [(name, f"열려 있어 옮기지 못했습니다: {e}")]
+
+    def _move_items(self, src_dir, dest_dir):
+        """src_dir 안의 모든 파일·하위 폴더를 dest_dir 로 하나씩 옮긴다 (잠금 파일 제외)"""
+        errs = []
+        try:
+            items = os.listdir(src_dir)
+        except OSError as e:
+            return [(os.path.basename(src_dir), f"폴더를 열 수 없음: {e}")]
+        for item in items:
+            if self._is_junk_file(item):
+                continue
+            errs.extend(self._move_one(os.path.join(src_dir, item), dest_dir))
+        return errs
+
+    def _remove_if_empty(self, folder):
+        """내용을 다 옮긴 폴더 정리 — 탐색기 부산물만 남았으면 지우고 빈 폴더 삭제.
+        열린 파일(잠금 파일 포함)이 남아 있으면 폴더는 그대로 둔다."""
+        try:
+            for n in os.listdir(folder):
+                if n.lower() in ('thumbs.db', 'desktop.ini'):
+                    try:
+                        os.remove(os.path.join(folder, n))
+                    except OSError:
+                        pass
+            os.rmdir(folder)
+        except OSError:
+            pass
 
     def _find_similar_company_key(self, cache, clean_company, threshold=0.80):
         """캐시에서 유사 회사명 검색 (자모 분해 기반, OCR 오인식 대응)"""

@@ -4765,6 +4765,28 @@ class SendMailDialog(QDialog):
         # 버튼
         btn_layout = QHBoxLayout()
         btn_layout.setSpacing(8)
+
+        # 수동 발송 — 서버 연결이 안 될 때 웹메일에 직접 붙여 보낼 수 있게 복사·열기만 한다
+        btn_manual = QPushButton("수동 발송")
+        btn_manual.setFixedSize(96, 36)
+        btn_manual.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn_manual.setToolTip("서식 본문을 복사하고 첨부 폴더와 웹메일을 엽니다 (발송은 웹메일에서 직접)")
+        btn_manual.setStyleSheet(f"""
+            QPushButton {{
+                background-color: transparent;
+                border: 1px solid {_CT['border']};
+                border-radius: 8px;
+                color: {_CT['fg_1']};
+                font-size: 9.5pt;
+                font-weight: 500;
+            }}
+            QPushButton:hover {{
+                background-color: {_CT['bg_4']};
+                color: {_CT['fg_0']};
+            }}
+        """)
+        btn_manual.clicked.connect(self._manual_send)
+        btn_layout.addWidget(btn_manual)
         btn_layout.addStretch()
 
         btn_cancel = QPushButton("취소")
@@ -4810,8 +4832,9 @@ class SendMailDialog(QDialog):
         # 상태
         self.lbl_status = QLabel("")
         self.lbl_status.setStyleSheet(f"color: {_CT['fg_3']}; font-size: 9pt;")
+        self.lbl_status.setWordWrap(True)
         layout.addWidget(self.lbl_status)
-    
+
     def _add_attachment(self):
         """파일 선택하여 첨부파일 추가"""
         from PyQt6.QtWidgets import QFileDialog
@@ -4976,6 +4999,53 @@ class SendMailDialog(QDialog):
 {body_html}
 {signature_html}
 </div>"""
+
+    def _manual_html(self) -> str:
+        """수동 발송용 서식 본문 — 실제 발송 본문과 같고, 로고만 붙여넣기에 실리도록 그림 자체를 넣는다."""
+        if self.html_body:
+            html = self._append_signature_to_html(self.html_body)
+        else:
+            html = self._build_html_with_signature(self.text_body.toPlainText())
+        try:
+            import base64
+            from .utils import resource_path
+            logo_path = resource_path("haedo_logo.png")
+            if os.path.exists(logo_path):
+                with open(logo_path, 'rb') as f:
+                    b64 = base64.b64encode(f.read()).decode()
+                html = html.replace('cid:haedo_logo', 'data:image/png;base64,' + b64)
+        except Exception:
+            pass
+        return html
+
+    def _manual_send(self):
+        """수동 발송 준비: 서식 본문 복사 + 첨부 폴더 열기 + 웹메일 열기. 발송·기록은 하지 않는다."""
+        from PyQt6.QtCore import QMimeData, QUrl
+        from PyQt6.QtGui import QDesktopServices
+        try:
+            mime = QMimeData()
+            mime.setHtml(self._manual_html())
+            mime.setText(self.text_body.toPlainText())
+            QApplication.clipboard().setMimeData(mime)
+
+            # 첨부 파일이 있는 폴더 열기 (같은 폴더는 한 번만)
+            opened = set()
+            for fp in self.attachments:
+                folder = os.path.dirname(os.path.abspath(fp))
+                if folder not in opened and os.path.isdir(folder):
+                    opened.add(folder)
+                    QDesktopServices.openUrl(QUrl.fromLocalFile(folder))
+
+            QDesktopServices.openUrl(QUrl(f"https://{self.smtp_server}"))
+
+            self.lbl_status.setText(
+                "📋 서식 본문을 복사했습니다. 웹메일 내용 칸에서 Ctrl+V 하세요.\n"
+                "받는 사람·참조·제목은 이 창에서 복사하고, 첨부는 열린 폴더에서 넣으세요."
+            )
+            self.lbl_status.setStyleSheet("color: #59c886; font-size: 9pt;")
+        except Exception as e:
+            self.lbl_status.setText(f"❌ 수동 발송 준비 실패: {e}")
+            self.lbl_status.setStyleSheet("color: #fa6863; font-size: 9pt;")
 
     def _send_mail(self):
         """메일 발송"""

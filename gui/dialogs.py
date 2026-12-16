@@ -5001,32 +5001,32 @@ class SendMailDialog(QDialog):
 </div>"""
 
     def _manual_html(self) -> str:
-        """수동 발송용 서식 본문 — 실제 발송 본문과 같고, 로고만 붙여넣기에 실리도록 그림 자체를 넣는다."""
+        """수동 발송용 서식 본문 — 웹메일 편집기의 소스 보기(<>)에 붙여 넣는 용도.
+
+        실제 발송 본문과 같되 (1) 문서 껍데기(html/head/body)를 벗겨 본문 조각만 남기고
+        (2) 메일에 첨부로 실리던 로고 그림은 뺀다(웹메일에서는 따라가지 못한다).
+        """
+        import re
         if self.html_body:
             html = self._append_signature_to_html(self.html_body)
         else:
             html = self._build_html_with_signature(self.text_body.toPlainText())
-        try:
-            import base64
-            from .utils import resource_path
-            logo_path = resource_path("haedo_logo.png")
-            if os.path.exists(logo_path):
-                with open(logo_path, 'rb') as f:
-                    b64 = base64.b64encode(f.read()).decode()
-                html = html.replace('cid:haedo_logo', 'data:image/png;base64,' + b64)
-        except Exception:
-            pass
-        return html
+        html = re.sub(r'<img[^>]*cid:haedo_logo[^>]*>', '', html, flags=re.IGNORECASE)
+        m = re.search(r'<body([^>]*)>(.*)</body>', html, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            sm = re.search(r'style="([^"]*)"', m.group(1), flags=re.IGNORECASE)
+            style = sm.group(1) if sm else ''
+            html = f'<div style="{style}">{m.group(2)}</div>'
+        return html.strip()
 
     def _manual_send(self):
         """수동 발송 준비: 서식 본문 복사 + 첨부 폴더 열기 + 웹메일 열기. 발송·기록은 하지 않는다."""
-        from PyQt6.QtCore import QMimeData, QUrl
+        from PyQt6.QtCore import QUrl
         from PyQt6.QtGui import QDesktopServices
         try:
-            mime = QMimeData()
-            mime.setHtml(self._manual_html())
-            mime.setText(self.text_body.toPlainText())
-            QApplication.clipboard().setMimeData(mime)
+            # 한비로 편집기는 붙여넣기에서 서식을 버리고 글자만 받는다(2026-12-16 확인)
+            # → 서식 본문의 소스를 글자로 복사해, 편집기의 소스 보기(<>)에 붙이게 한다.
+            QApplication.clipboard().setText(self._manual_html())
 
             # 첨부 파일이 있는 폴더 열기 (같은 폴더는 한 번만)
             opened = set()
@@ -5038,9 +5038,10 @@ class SendMailDialog(QDialog):
 
             QDesktopServices.openUrl(QUrl(f"https://{self.smtp_server}"))
 
+            self.lbl_status.setTextFormat(Qt.TextFormat.PlainText)
             self.lbl_status.setText(
-                "📋 서식 본문을 복사했습니다. 웹메일 내용 칸에서 Ctrl+V 하세요.\n"
-                "받는 사람·참조·제목은 이 창에서 복사하고, 첨부는 열린 폴더에서 넣으세요."
+                "📋 서식 본문을 복사했습니다. 웹메일 편집기의 <> (소스 코드) 버튼을 누르고\n"
+                "그 창에서 Ctrl+V → 저장 하세요. 주소·제목은 이 창에서, 첨부는 열린 폴더에서."
             )
             self.lbl_status.setStyleSheet("color: #59c886; font-size: 9pt;")
         except Exception as e:

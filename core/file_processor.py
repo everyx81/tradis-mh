@@ -21,7 +21,7 @@ from .constants import (
 )
 from .utils import (
     sanitize_filename, get_unique_filename, cleanup_company_name,
-    parse_renamed_filename, RE_ID_PAREN, find_id_paren, split_base_id, is_split_id,
+    parse_renamed_filename, RE_ID_PAREN, find_id_paren, split_base_id, is_split_id, split_mark,
     normalize_id, is_similar_id,
     is_prefix_match_id, filename_doc_token, normalize_doc_type as _norm_dt
 )
@@ -2674,6 +2674,16 @@ class AutoRenamer:
         collected = 0
         exclude = exclude_names or set()
 
+        # 분할 신고 건: 같은 B/L 번호가 이름에 들어 있어도 분할 표기가 다르면 다른 카드의 서류다
+        # (본체 PSSE…452 합치기가 PSSE…452(분할A) 카드 서류·정리 폴더까지 끌고 오던 문제)
+        _tid_split = split_mark(target_id)
+
+        def _other_card(name, is_dir=False):
+            if is_dir:
+                return split_mark(name) != _tid_split
+            _fid = parse_renamed_filename(name)[1]
+            return bool(_fid) and split_mark(_fid) != _tid_split
+
         try:
             items = os.listdir(dr)
         except Exception:
@@ -2691,7 +2701,7 @@ class AutoRenamer:
                 if item in exclude:
                     continue
                 # 파일명에 송품장번호 포함 여부 (대소문자 무시, 공백 제거)
-                if tid_upper in normalize_id(item):
+                if tid_upper in normalize_id(item) and not _other_card(item):
                     dst = os.path.join(archive_dir, item)
                     if not os.path.exists(dst):
                         try:
@@ -2704,10 +2714,13 @@ class AutoRenamer:
                             self.log(f" -> [수집 실패] {item}: {e}")
 
             elif os.path.isdir(item_path):
+                # 다른 분할 카드의 정리 폴더는 건드리지 않는다
+                if _other_card(item, is_dir=True):
+                    continue
                 # 폴더 내 파일 중 송품장번호 포함 파일이 있는지 확인
                 try:
                     has_related = any(
-                        tid_upper in normalize_id(f)
+                        tid_upper in normalize_id(f) and not _other_card(f)
                         for f in os.listdir(item_path)
                         if os.path.isfile(os.path.join(item_path, f))
                     )

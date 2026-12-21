@@ -2550,16 +2550,17 @@ class JarvisGUI(QMainWindow):
 
         # 정산서 파일에서 B/L 번호 추출
         bl_numbers = []
-        pattern = re.compile(r'^(.+?)\(([^)]+)\).*정산서\.pdf$', re.IGNORECASE)
+        from core.utils import parse_renamed_filename
         try:
             for folder in os.listdir(path):
                 folder_path = os.path.join(path, folder)
                 if not os.path.isdir(folder_path):
                     continue
                 for fname in os.listdir(folder_path):
-                    m = pattern.match(fname)
-                    if m:
-                        bl_id = m.group(2).strip()
+                    if not fname.lower().endswith('정산서.pdf'):
+                        continue
+                    bl_id = (parse_renamed_filename(fname)[1] or '').strip()
+                    if bl_id:
                         if bl_id not in bl_numbers:
                             bl_numbers.append(bl_id)
         except Exception:

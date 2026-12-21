@@ -1809,7 +1809,7 @@ class GroupCard(GlassFrame):
                                 uncl_amounts = {}
                                 if os.path.exists(self.directory):
                                     import re as _re
-                                    from core.utils import RE_ID_PAREN, normalize_id
+                                    from core.utils import find_id_paren, normalize_id
                                     _card_id = normalize_id(self.text_id) if hasattr(self, 'text_id') and self.text_id else ""
                                     for f in os.listdir(self.directory):
                                         if not f.lower().endswith('.pdf'):
@@ -1819,7 +1819,7 @@ class GroupCard(GlassFrame):
                                         if "청구서" in f and "계산서" not in f:
                                             continue
                                         # 파일에 BL번호가 있으면서 현재 건과 다른 BL이면 제외
-                                        _f_match = RE_ID_PAREN.search(f)
+                                        _f_match = find_id_paren(f)
                                         if _f_match and _card_id:
                                             _f_id = normalize_id(_f_match.group(1).strip())
                                             if _f_id != _card_id:

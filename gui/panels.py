@@ -2235,7 +2235,9 @@ class FileManagerWidget(QWidget):
         if exclude_path:
             exclude_path = os.path.normpath(exclude_path)
 
-        bl_upper = bl_number.upper()
+        # 선적서류 폴더에는 분할 표기가 없다 — B/L 본체로 찾는다
+        from core.utils import split_base_id
+        bl_upper = split_base_id(bl_number).upper()
         results = []
         seen_folders = set()
         max_depth = 4  # depth 3까지 포함 (0-indexed)
@@ -2825,12 +2827,13 @@ class FileManagerWidget(QWidget):
         print(f"[메일 보내기] _do_mail_send 진입: filename={filename}")
 
         # 파일명에서 B/L, 업체명 파싱: {company}({bl_id})정산서.pdf
-        match = re.search(r'^(.+?)\(([^)]+)\)', filename)
-        if not match:
+        # (공용 해석 함수 사용 — 분할 건처럼 괄호가 겹친 ID 도 같은 방식으로 읽는다)
+        from core.utils import parse_renamed_filename
+        company, bl_id = parse_renamed_filename(filename)[:2]
+        company, bl_id = (company or "").strip(), (bl_id or "").strip()
+        if not company or not bl_id:
             JarvisMessageBox.warning(self, "오류", f"파일명에서 B/L 번호를 추출할 수 없습니다.\n{filename}")
             return
-        company = match.group(1).strip()
-        bl_id = match.group(2).strip()
 
         # EmailConfig 구성
         config_path = get_config_path()

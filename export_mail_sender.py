@@ -220,6 +220,10 @@ class ExportMailSender:
         """
         import concurrent.futures
 
+        # 메일에는 분할 표기가 없다 — 분할 건도 B/L 본체로 찾는다
+        from core.utils import split_base_id
+        bl_number = split_base_id(bl_number)
+
         # 1) 캐시 확인
         cached = ExportMailSender._search_cache.get(bl_number)
         if cached:

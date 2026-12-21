@@ -21,7 +21,8 @@ from .constants import (
 )
 from .utils import (
     sanitize_filename, get_unique_filename, cleanup_company_name,
-    parse_renamed_filename, RE_ID_PAREN, normalize_id, is_similar_id,
+    parse_renamed_filename, RE_ID_PAREN, find_id_paren, split_base_id, is_split_id,
+    normalize_id, is_similar_id,
     is_prefix_match_id, filename_doc_token, normalize_doc_type as _norm_dt
 )
 from .ocr import gemini_ocr, extract_document_info_ai
@@ -1132,6 +1133,119 @@ class AutoRenamer:
             docs[doc_key] = f
             return doc_key
 
+        # ── 2.5차: 분할 신고 카드 사이 서류 재배분 ──
+        # 분할 신고 건은 카드가 'BL' 과 'BL(분할A)' 로 나뉘지만, 납부고지서·정산서·
+        # 수입세금계산서·수수료계산서의 본문 B/L 에는 분할 표기가 없어 전부 본체 카드로
+        # 몰린다. B/L 로는 가를 수 없으므로 서류에 찍힌 신고번호(각 카드 신고필증과 대조)로
+        # 제 카드를 찾고, 신고번호가 없는 비용 서류는 카드별 정산서 항목 금액으로 찾는다.
+        # 옮긴 서류는 파일명 ID 도 그 카드 것으로 바꿔, 병합·메일 등 뒤 단계가 파일명만
+        # 보고도 같은 결론에 닿게 한다.
+        from .form_parser import extract_doc_evidence as _doc_evidence
+
+        def _settle_amts(bl_data, doctype):
+            _sfn, _cached, _items = _find_settlement_cached(bl_data)
+            _kws = _build_search_kws(doctype)
+            _out = []
+            for _bi in _items:
+                _nm = str(_bi.get('name', '')).upper().replace(' ', '')
+                if _nm and any(_kw and (_kw in _nm or _nm in _kw) for _kw in _kws):
+                    _a = _parse_amount(_bi.get('amount', 0))
+                    if _a > 0:
+                        _out.append(_a)
+            return _out
+
+        def _split_target(f, d, cur, keys, decl_of, weight_of, phase):
+            """분할 가족 카드 중 서류 f 가 속할 카드. 근거가 없으면 지금 카드(cur).
+
+            phase 'decl'  : 서류에 찍힌 신고번호가 한 카드의 신고필증과만 맞을 때
+            phase 'amount': 신고번호가 없는 비용 서류 — 카드별 정산서 항목 금액
+                            (정산서가 제 카드로 간 뒤에 봐야 하므로 단계를 나눈다)"""
+            nos, weights = _doc_evidence(os.path.join(dr, f))
+            owners = [k for k in keys if nos & decl_of[k]]
+            if phase == 'decl':
+                return (owners[0], "신고번호") if len(owners) == 1 else (cur, None)
+            if nos or _is_anchor_doc(d):
+                return cur, None     # 양쪽 신고번호가 다 찍힌 합산 서류, 또는 번호 없는 앵커
+            cached = _cache_lookup(f)
+            amt = _parse_amount((cached or {}).get('total_amount', 0))
+            if amt <= 0:
+                return cur, None
+            cands = [k for k in keys if amt in _settle_amts(groups[k], d)]
+            if len(cands) == 1:
+                return cands[0], "정산서 금액"
+            if len(cands) > 1:
+                # 두 카드 정산서 금액이 같다 — 신고필증 총중량이 서류에 찍힌 쪽
+                by_w = [k for k in cands
+                        if weight_of[k] and any(abs(w - weight_of[k]) < 0.005 for w in weights)]
+                if len(by_w) == 1:
+                    return by_w[0], "정산서 금액+중량"
+            return cur, None
+
+        def _rename_to_card(f, old_id, new_id):
+            """서류 파일명의 괄호 ID 를 새 카드 ID 로. 바꾼(또는 그대로인) 파일명 반환."""
+            token = f"({old_id})"
+            if token not in f:
+                return f
+            nn = f.replace(token, f"({new_id})", 1)
+            nn = _re.sub(r'\(\d+\)(?=\.pdf$)', '', nn, flags=_re.IGNORECASE)  # 겹침 꼬리표 제거
+            np_ = os.path.join(dr, nn)
+            if os.path.exists(np_):
+                np_ = get_unique_filename(np_)
+                nn = os.path.basename(np_)
+            try:
+                os.rename(os.path.join(dr, f), np_)
+                gemini_ocr._update_cache_key(os.path.join(dr, f), np_)
+                if _cache_map is not None and f in _cache_map:
+                    _cache_map[nn] = _cache_map.pop(f)
+                return nn
+            except Exception as _e:
+                self.log(f" -> [실패] 분할 건 이름 변경 오류: {_e}")
+                return f
+
+        _families = {}
+        for _k in groups:
+            _families.setdefault(normalize_id(split_base_id(_k)), []).append(_k)
+        for _keys in _families.values():
+            if len(_keys) < 2 or not any(is_split_id(_k) for _k in _keys):
+                continue
+            _decl_of, _weight_of = {}, {}
+            for _k in _keys:
+                _nos, _w = set(), 0.0
+                for _dk, _fn in groups[_k]['docs'].items():
+                    if "신고필증" in _dk:
+                        _n1, _w1 = _doc_evidence(os.path.join(dr, _fn))
+                        _nos |= _n1
+                        _w = _w or (_w1[0] if _w1 else 0.0)
+                _decl_of[_k], _weight_of[_k] = _nos, _w
+            # 카드마다 신고필증 신고번호가 있고 서로 겹치지 않아야 가를 수 있다
+            _all_nos = [n for _k in _keys for n in _decl_of[_k]]
+            if any(not _decl_of[_k] for _k in _keys) or len(_all_nos) != len(set(_all_nos)):
+                continue
+            for _phase in ('decl', 'amount'):
+                _plan = {_k: [] for _k in _keys}
+                _moved = False
+                for _k in _keys:
+                    for _dk, _fn in list(groups[_k]['docs'].items()):
+                        _c1, _i1, _d1, _s1 = parse_renamed_filename(_fn)
+                        if "신고필증" in _dk or not _d1:
+                            _plan[_k].append(_fn)
+                            continue
+                        _tgt, _why = _split_target(_fn, _d1, _k, _keys, _decl_of, _weight_of, _phase)
+                        if _tgt != _k:
+                            _new_fn = _rename_to_card(_fn, _i1, _tgt)
+                            self.log(f" -> [분할 건 배분/{_why}] {_k} → {_tgt}: {_new_fn}")
+                            _fn = _new_fn
+                            _moved = True
+                        _plan[_tgt].append(_fn)
+                if not _moved:
+                    continue
+                for _k in _keys:
+                    groups[_k]['docs'] = {}
+                    for _fn in _plan[_k]:
+                        _c1, _i1, _d1, _s1 = parse_renamed_filename(_fn)
+                        _add_to_group(_k, _fn, _c1, _d1 or "문서", _s1,
+                                      trusted_company=_is_anchor_doc(_d1))
+
         # ── 3차: 앵커 미일치 ID 비용 계산서 재배정 ──
         # 검사기관 접수번호 등 미검증 ID가 파일명에 박힌 경우,
         # ID 를 버리고 회사명·사업자번호+금액(OCR 캐시)으로 올바른 카드를 찾는다.
@@ -1399,7 +1513,7 @@ class AutoRenamer:
                 # 이체증·신고서·청구서는 정산서에 병합하면 안 되는 서류이므로 제외
                 if is_merge_excluded_file(f):
                     continue
-                match = RE_ID_PAREN.search(f)
+                match = find_id_paren(f)
                 if match:
                     f_id_raw = match.group(1).strip()
                     f_id = normalize_id(f_id_raw)
@@ -1840,7 +1954,7 @@ class AutoRenamer:
                         _ti_n = normalize_id(ti)
                         _own = []
                         for _f in exact_others:
-                            _fm = RE_ID_PAREN.search(_f)
+                            _fm = find_id_paren(_f)
                             if _fm and normalize_id(_fm.group(1).strip()) == _ti_n:
                                 _own.append(_f)
                         if _own:
@@ -2004,7 +2118,7 @@ class AutoRenamer:
                     if (_ocr_cache.get(f) or {}).get('name_policy') in ('preserve', 'unreadable'):
                         continue
                     # 파일에 BL번호가 있으면서 현재 건과 다른 BL이면 제외
-                    f_match = RE_ID_PAREN.search(f)
+                    f_match = find_id_paren(f)
                     if f_match and normalized_ti:
                         f_id_raw = f_match.group(1).strip()
                         f_id = normalize_id(f_id_raw)

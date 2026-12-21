@@ -716,6 +716,40 @@ def extract_declaration_no(fp):
     return val
 
 
+_DOC_EVIDENCE_MEMO = {}  # {(경로, mtime): (신고번호 집합, 중량 집합)}
+RE_WEIGHT_KG = re.compile(r'([\d,]+(?:\.\d+)?)[ \t]*KGS?\b', re.IGNORECASE)
+
+
+def extract_doc_evidence(fp):
+    """서류 1페이지 글자층에 찍힌 (신고번호 집합, 중량(KG) 목록). 못 읽으면 (set(), []).
+
+    분할 신고 건은 B/L 본체가 같아 B/L 로는 어느 신고분 서류인지 가를 수 없다.
+    납부고지서·정산서·수입세금계산서·통관수수료계산서에는 신고번호가 찍혀 있고,
+    포워더 서류에는 중량이 찍혀 있다 — 카드 배분의 근거. 중량 목록은 등장 순서
+    (신고필증은 첫 값이 총중량)."""
+    try:
+        key = (fp, os.path.getmtime(fp))
+    except OSError:
+        return set(), []
+    if key in _DOC_EVIDENCE_MEMO:
+        return _DOC_EVIDENCE_MEMO[key]
+    nos, weights = set(), []
+    try:
+        text = _first_page_text(fp) or ''
+        nos = {m.upper() for m in RE_DECLARATION_NO.findall(text)}
+        for m in RE_WEIGHT_KG.findall(text):
+            try:
+                w = float(m.replace(',', ''))
+            except ValueError:
+                continue
+            if w > 0:
+                weights.append(w)
+    except Exception:
+        nos, weights = set(), []
+    _DOC_EVIDENCE_MEMO[key] = (nos, weights)
+    return nos, weights
+
+
 def is_cargo_mgmt_no(value, text):
     """AI 가 B/L 로 집어온 값이 실제로는 ⑤화물관리번호인지 판단.
 

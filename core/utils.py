@@ -80,6 +80,34 @@ RE_COMPANY_SPLIT = re.compile(r'([가-힣\s]+?)([\s\(]*[a-zA-Z])')
 RE_FILE_PATTERN = re.compile(r'^.+?\(.+?\).+?\.pdf$')
 RE_INVALID_CHARS = re.compile(r'[\\/*?:"<>|]')
 RE_ID_PAREN = re.compile(r'\(([^()]+)\)')
+# 분할 신고 표기 — 수입신고필증 B/L 칸의 "PSSE26120452(분할:A)".
+# 파일명에는 ':' 을 쓸 수 없어 "회사(PSSE26120452(분할A))종류.pdf" 처럼 괄호가 겹친다.
+# 분할 건은 B/L 본체가 같아도 신고가 따로이므로 카드도 따로다 — 표기까지가 ID.
+RE_SPLIT_MARK = re.compile(r'\(분할:?\s*([A-Za-z0-9]{0,3})\)\s*$')
+RE_SPLIT_ID_PAREN = re.compile(r'\(([A-Za-z0-9_\-]+\(분할[A-Za-z0-9]{0,3}\))\)')
+
+
+def split_mark(identifier) -> str:
+    """분할 표기의 기호('A' 등). 분할 건이 아니면 None, 기호 없는 '(분할)' 은 ''."""
+    m = RE_SPLIT_MARK.search(str(identifier or '').replace(' ', ''))
+    return m.group(1).upper() if m else None
+
+
+def is_split_id(identifier) -> bool:
+    return split_mark(identifier) is not None
+
+
+def split_base_id(identifier) -> str:
+    """분할 표기를 뗀 B/L 본체. 메일·선적서류 폴더처럼 tradis 바깥을 찾을 때 쓴다
+    (바깥 서류에는 분할 표기가 없다)."""
+    s_ = str(identifier or '').strip()
+    return RE_SPLIT_MARK.sub('', s_).strip() if s_ else s_
+
+
+def find_id_paren(filename):
+    """파일명에서 괄호 ID 를 찾는다 (match 객체, group(1) = ID). 분할 표기로 겹친 괄호를
+    한 덩어리로 읽는다 — RE_ID_PAREN.search 를 직접 쓰면 안쪽 '(분할A)' 만 집힌다."""
+    return RE_SPLIT_ID_PAREN.search(filename or '') or RE_ID_PAREN.search(filename or '')
 
 # --- 한글 자모 분해 (OCR 회사명 유사도 비교용) ---
 _CHOSUNG = 'ㄱㄲㄴㄷㄸㄹㅁㅂㅃㅅㅆㅇㅈㅉㅊㅋㅌㅍㅎ'
@@ -131,6 +159,10 @@ def is_prefix_match_id(id1: str, id2: str) -> bool:
         COHEAR597YN074A vs COHEAR597YN074AB → False (영문 뒤 영문 → 합산BL, 별건)
         COHEAR597YN074 vs COHEAR597YN999 → False (다른 번호)
     """
+    # 분할 표기가 다르면 다른 신고건 (본체 ↔ 분할A, 분할A ↔ 분할B)
+    if split_mark(id1) != split_mark(id2):
+        return False
+    id1, id2 = split_base_id(id1), split_base_id(id2)
     n1, n2 = normalize_id(id1), normalize_id(id2)
     if n1 == n2:
         return True
@@ -152,6 +184,10 @@ def is_similar_id(id1: str, id2: str, threshold: float = 0.75) -> bool:
         2324117007 vs OOLU2324117007 → 같은 건 (숫자 부분 동일, 선사코드 누락)
     """
     from difflib import SequenceMatcher
+    # 분할 표기가 다르면 다른 신고건 — 같으면 표기를 떼고 본체끼리 비교
+    if split_mark(id1) != split_mark(id2):
+        return False
+    id1, id2 = split_base_id(id1), split_base_id(id2)
     # normalize 전 원본으로 선사코드 누락 체크 (O→0 치환 전)
     u1, u2 = id1.replace(" ", "").upper(), id2.replace(" ", "").upper()
     if u1 == u2:
@@ -291,7 +327,7 @@ def _parse_by_custom_pattern(filename: str, pattern: str) -> Tuple[Optional[str]
     # 패턴을 정규식으로 변환: {company} → (?P<company>.+?), {bl} → (?P<bl>[A-Za-z0-9_\-]+)
     regex_pat = _re.escape(pat_body)
     regex_pat = regex_pat.replace(r'\{company\}', '(?P<company>.+?)')
-    regex_pat = regex_pat.replace(r'\{bl\}', r'(?P<bl>[A-Za-z0-9_\-]+)')
+    regex_pat = regex_pat.replace(r'\{bl\}', r'(?P<bl>[A-Za-z0-9_\-]+(?:\(분할[A-Za-z0-9]{0,3}\))?)')
     regex_pat = regex_pat.replace(r'\{doctype\}', '(?P<doctype>.+?)')
     regex_pat = regex_pat.replace(r'\{amount\}', '(?P<amount>.*?)')
     regex_pat = '^' + regex_pat + '$'
@@ -353,8 +389,9 @@ def _parse_default_pattern(filename: str) -> Tuple[Optional[str], Optional[str],
     all_parens = list(RE_ID_PAREN.finditer(filename))
     if not all_parens:
         return None, None, None, None
-    best_match = None
-    for m in reversed(all_parens):
+    # 분할 표기로 괄호가 겹친 ID 는 한 덩어리로 읽는다
+    best_match = RE_SPLIT_ID_PAREN.search(filename)
+    for m in ([] if best_match else reversed(all_parens)):
         content = m.group(1).strip()
         if re.match(r'^[A-Za-z0-9_\-]+$', content):
             if re.match(r'^\d+$', content):

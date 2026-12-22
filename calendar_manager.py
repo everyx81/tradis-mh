@@ -6,12 +6,14 @@ JARVIS MK3 일정 & 메모 관리 모듈
 
 import os
 import sys
-import json
 import uuid
 from datetime import datetime, timedelta
 from typing import List, Dict, Optional
+import functools
 import threading
 import time
+
+from core.safe_store import load_json, save_json
 
 # Windows 알림 - winotify 사용 (안정적인 네이티브 토스트)
 try:
@@ -72,6 +74,15 @@ class WindowsNotifier:
             return False
 
 
+def _locked(fn):
+    """읽기→수정→저장을 한 덩어리로 묶는다 (알림 스레드와 화면이 서로의 저장을 덮지 않게)."""
+    @functools.wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        with self._op_lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class LocalScheduleManager:
     """로컬 JSON 파일 기반 일정 & 메모 관리"""
     
@@ -93,59 +104,75 @@ class LocalScheduleManager:
         self._ui_callbacks = []  # UI 갱신 콜백 리스트
         self._cached_data = None  # [PERF] 메모리 캐시 (디스크 I/O 감소)
         self._cache_lock = threading.Lock()
+        self._op_lock = threading.RLock()
+        self._memo_callbacks = []   # 메모 내용 저장 알림 (일정 탭 ↔ 메모 트레이)
+        self.load_failed = False    # 파일을 못 읽은 상태 — 이 동안은 저장하지 않는다
+        self.load_notice = ""       # 사용자에게 한 번 알릴 문구 (복구·손상)
 
         # 데이터 파일 초기화
         self._ensure_data_file()
     
     def _ensure_data_file(self):
         """데이터 파일이 없으면 생성"""
-        if not os.path.exists(self.data_file):
+        self._load_data()   # 직전본(.bak) 복구까지 먼저 시도
+        if not self.load_failed and not os.path.exists(self.data_file):
             self._save_data({"schedules": [], "memos": []})
     
+    @_locked
     def _load_data(self) -> Dict:
         """데이터 파일 로드 (메모리 캐시 우선, 변경 시만 디스크 읽기)"""
         with self._cache_lock:
             if self._cached_data is not None:
                 return self._cached_data
-        try:
-            with open(self.data_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                if "memos" not in data:
-                    data["memos"] = []
-
-                is_modified = False
-                for schedule in data.get("schedules", []):
-                    # 마이그레이션 로직 (이전 속성을 새로운 구조로 변환)
-                    if "alerts" not in schedule:
-                        old_val = schedule.pop("remind_minutes_list", None)
-                        if old_val is None:
-                            old_val = schedule.pop("remind_minutes", [60])
-                        schedule["alerts"] = old_val if isinstance(old_val, list) else [old_val]
-                        is_modified = True
-
-                    if "reminded_alerts" not in schedule:
-                        schedule["reminded_alerts"] = schedule.pop("reminded_at", [])
-                        is_modified = True
-
-                    if "snooze_until" not in schedule:
-                        schedule["snooze_until"] = None
-                        is_modified = True
-
-                if is_modified:
-                    self._save_data(data)
-
-                with self._cache_lock:
-                    self._cached_data = data
-                return data
-        except Exception as e:
-            print(f"[데이터 로드 오류] {e}")
+        data, status = load_json(self.data_file)
+        self.load_failed = (status == 'locked')
+        if status == 'restored':
+            self.load_notice = ("일정·메모 파일이 손상되어 직전 저장본으로 되살렸습니다.\n"
+                                "마지막에 고친 내용이 빠졌을 수 있으니 확인해 주세요.")
+        elif status == 'corrupt':
+            self.load_notice = ("일정·메모 파일이 손상되어 읽지 못했습니다.\n"
+                                "손상된 파일은 data 폴더에 'schedules.json.corrupt-…' 이름으로 보관했습니다.")
+        elif status == 'locked':
+            self.load_notice = ("일정·메모 파일을 읽지 못했습니다 (다른 프로그램이 사용 중).\n"
+                                "기존 내용을 지키기 위해 저장을 멈췄습니다. 프로그램을 다시 시작해 주세요.")
+        if data is None:
+            # 'locked' 의 빈 값은 화면 표시용일 뿐 — _save_data 가 저장을 거부한다
             return {"schedules": [], "memos": []}
+
+        data.setdefault("schedules", [])
+        data.setdefault("memos", [])
+        is_modified = False
+        for schedule in data["schedules"]:
+            # 마이그레이션 로직 (이전 속성을 새로운 구조로 변환)
+            if "alerts" not in schedule:
+                old_val = schedule.pop("remind_minutes_list", None)
+                if old_val is None:
+                    old_val = schedule.pop("remind_minutes", [60])
+                schedule["alerts"] = old_val if isinstance(old_val, list) else [old_val]
+                is_modified = True
+
+            if "reminded_alerts" not in schedule:
+                schedule["reminded_alerts"] = schedule.pop("reminded_at", [])
+                is_modified = True
+
+            if "snooze_until" not in schedule:
+                schedule["snooze_until"] = None
+                is_modified = True
+
+        if is_modified:
+            self._save_data(data)
+
+        with self._cache_lock:
+            self._cached_data = data
+        return data
     
     def _save_data(self, data: Dict) -> bool:
         """데이터 파일 저장 + 메모리 캐시 동시 갱신"""
+        if self.load_failed:
+            print("[데이터 저장 보류] 기존 파일을 읽지 못한 상태라 덮어쓰지 않습니다.")
+            return False
         try:
-            with open(self.data_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            save_json(self.data_file, data)
             with self._cache_lock:
                 self._cached_data = data
             return True
@@ -163,6 +190,10 @@ class LocalScheduleManager:
         """UI 갱신 콜백 등록 (스누즈/완료/반복 등 데이터 변경 시 호출됨)"""
         self._ui_callbacks.append(callback)
 
+    def register_memo_callback(self, callback):
+        """메모 내용이 저장될 때 호출할 콜백 등록: callback(memo_id, content)"""
+        self._memo_callbacks.append(callback)
+
     def _notify_ui(self):
         """등록된 UI 콜백 호출"""
         for cb in self._ui_callbacks:
@@ -173,6 +204,7 @@ class LocalScheduleManager:
     
     # ========== 일정 관리 ==========
     
+    @_locked
     def list_schedules(self, include_completed: bool = False) -> List[Dict]:
         """일정 목록 조회 (날짜순 정렬)"""
         data = self._load_data()
@@ -185,6 +217,7 @@ class LocalScheduleManager:
         schedules.sort(key=lambda x: x.get("datetime", ""))
         return schedules
     
+    @_locked
     def add_schedule(self, title: str, dt: datetime, note: str = "", alerts: list = None, repeat: str = "None") -> Dict:
         """일정 추가 (alerts: [0, 15, 60, ...] 대상시간으로부터 몇 분 전에 알릴 것인지의 리스트)"""
         if alerts is None:
@@ -210,6 +243,7 @@ class LocalScheduleManager:
             self._trigger_update() # 스레드 깨우기
         return schedule
     
+    @_locked
     def update_schedule(self, schedule_id: str, **kwargs) -> Optional[Dict]:
         """일정 수정"""
         data = self._load_data()
@@ -232,6 +266,7 @@ class LocalScheduleManager:
                 return schedule
         return None
     
+    @_locked
     def delete_schedule(self, schedule_id: str) -> bool:
         """일정 삭제"""
         data = self._load_data()
@@ -248,6 +283,7 @@ class LocalScheduleManager:
         """일정 완료 처리"""
         return self.update_schedule(schedule_id, completed=True) is not None
         
+    @_locked
     def snooze_schedule(self, schedule_id: str, minutes: int = 15) -> bool:
         """[NEW] Snooze: 일정을 n분 뒤로 강제 연기 (알림기록은 유지, 스누즈 타이머만 세팅)"""
         data = self._load_data()
@@ -265,6 +301,7 @@ class LocalScheduleManager:
     
     # ========== 메모 관리 ==========
     
+    @_locked
     def list_memos(self) -> List[Dict]:
         """메모 목록 조회 (최신순)"""
         data = self._load_data()
@@ -272,6 +309,7 @@ class LocalScheduleManager:
         memos.sort(key=lambda x: x.get("created_at", ""), reverse=True)
         return memos
     
+    @_locked
     def add_memo(self, title: str, content: str = "") -> Dict:
         """메모 추가"""
         data = self._load_data()
@@ -289,6 +327,7 @@ class LocalScheduleManager:
         self._save_data(data)
         return memo
     
+    @_locked
     def update_memo(self, memo_id: str, **kwargs) -> Optional[Dict]:
         """메모 수정"""
         data = self._load_data()
@@ -299,10 +338,18 @@ class LocalScheduleManager:
                     if key in ["title", "content", "locked"]:
                         memo[key] = value
                 memo["updated_at"] = datetime.now().isoformat()
-                self._save_data(data)
+                if not self._save_data(data):
+                    return None
+                if "content" in kwargs:
+                    for cb in list(self._memo_callbacks):
+                        try:
+                            cb(memo_id, memo["content"])
+                        except Exception as e:
+                            print(f"[메모 동기화 오류] {e}")
                 return memo
         return None
     
+    @_locked
     def delete_memo(self, memo_id: str) -> bool:
         """메모 삭제 (잠긴 메모는 삭제 불가)"""
         data = self._load_data()
@@ -320,6 +367,7 @@ class LocalScheduleManager:
     
     # ========== 알림 관리 ==========
     
+    @_locked
     def check_reminders(self) -> List[Dict]:
         """알림 시간이 된 일정 확인 및 알림 발송 (다중 알림, 스누즈 지원)"""
         now = datetime.now()
@@ -458,6 +506,7 @@ class LocalScheduleManager:
 
         return triggered
 
+    @_locked
     def _get_next_reminder_time(self) -> Optional[datetime]:
         """가장 가까운 다음 알림 시간 계산"""
         now = datetime.now()

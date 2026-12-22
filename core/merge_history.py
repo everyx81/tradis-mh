@@ -16,7 +16,8 @@ manifest.json 스키마:
     "archive_dir": "C:/.../작업폴더/삼성물산_HBL12345",
     "merged_file": "삼성물산(HBL12345)정산서.pdf",   # kind=archive 면 None
     "backed_up": ["a.pdf", ...],          # 백업 폴더에 보관된 원본 (병합 후 삭제 대상이던 것)
-    "moved": [{"name": "b.pdf", "from": "원래 폴더", "to": "정리 폴더"}, ...],
+    "moved": [{"name": "b.pdf", "from": "원래 폴더", "to": "정리 폴더",
+               "saved_as": "b(1).pdf"}, ...],   # saved_as 는 이름이 겹쳐 번호를 붙였을 때만
     "aliases": [["표기", "한글상호"], ...] # 이 작업에서 학습된 별칭 (되돌리기 시 취소)
   }
 
@@ -28,10 +29,11 @@ manifest.json 스키마:
 import os
 import sys
 import json
-import time
 import shutil
 import threading
 from datetime import datetime, timedelta
+
+from .safe_move import free_path, move_keep
 
 RETENTION_DAYS = 7
 MAX_TOTAL_BYTES = 1024 * 1024 * 1024  # 1GB 초과 시 오래된 것부터 정리
@@ -102,8 +104,10 @@ def _send_to_trash(path):
 def new_entry(kind, bl_id, folder_name, work_dir, archive_dir, merged_file=None):
     """작업 시작 시 기록 객체 생성 + 백업 폴더 확보. 반환된 dict를 채운 뒤 save_entry()."""
     entry_id = f"{datetime.now().strftime('%Y%m%d-%H%M%S')}_{_sanitize(folder_name)}"
-    backup_dir = os.path.join(_backup_root(), entry_id)
-    os.makedirs(backup_dir, exist_ok=True)
+    # 같은 초에 같은 폴더를 다시 정리해도 앞 작업의 백업과 섞이지 않게 한다
+    backup_dir = free_path(os.path.join(_backup_root(), entry_id))
+    entry_id = os.path.basename(backup_dir)
+    os.makedirs(backup_dir)
     return {
         'id': entry_id,
         'created': datetime.now().isoformat(timespec='seconds'),
@@ -126,23 +130,19 @@ def backup_dir_of(entry):
 
 def backup_file(entry, src_path):
     """삭제 대신 파일을 백업 폴더로 이동. 성공 시 True."""
-    name = os.path.basename(src_path)
-    dst = os.path.join(backup_dir_of(entry), name)
-    if os.path.exists(dst):
-        base, ext = os.path.splitext(name)
-        dst = os.path.join(backup_dir_of(entry), f"{base}_{int(time.time())}{ext}")
-        name = os.path.basename(dst)
     try:
-        shutil.move(src_path, dst)
-        entry['backed_up'].append(name)
+        entry['backed_up'].append(move_keep(src_path, backup_dir_of(entry)))
         return True
     except Exception:
         return False
 
 
-def record_move(entry, name, src_dir, dst_dir):
-    """정리 폴더로 이동된 파일 기록 (되돌리기 시 원위치)."""
-    entry['moved'].append({'name': name, 'from': src_dir, 'to': dst_dir})
+def record_move(entry, name, src_dir, dst_dir, saved_as=None):
+    """정리 폴더로 이동된 파일 기록 (되돌리기 시 원위치). saved_as: 번호가 붙은 실제 이름."""
+    mv = {'name': name, 'from': src_dir, 'to': dst_dir}
+    if saved_as and saved_as != name:
+        mv['saved_as'] = saved_as
+    entry['moved'].append(mv)
 
 
 def append_moves(entry_id, moves):
@@ -179,17 +179,42 @@ def save_entry(entry):
 
 
 def discard_entry(entry):
-    """작업이 취소/실패했을 때: 백업했던 파일을 작업 폴더로 되돌리고 백업 폴더 삭제."""
+    """작업이 취소/실패했을 때: 백업·이동했던 파일을 모두 제자리로 되돌린다.
+
+    제자리에 같은 이름이 생겼으면 번호를 붙여 되돌린다. 되돌리지 못한 파일의
+    [(이름, 지금 있는 폴더)] 를 반환하며, 그 파일이 든 백업 폴더는 지우지 않는다.
+    """
     bdir = backup_dir_of(entry)
-    for name in entry.get('backed_up', []):
-        src = os.path.join(bdir, name)
-        dst = os.path.join(entry.get('work_dir', ''), name)
+    back = [(n, n, bdir, entry.get('work_dir', '')) for n in entry.get('backed_up', [])]
+    back += [(mv['name'], mv.get('saved_as') or mv['name'], mv['to'], mv['from'])
+             for mv in entry.get('moved', [])]
+    stuck = []
+    for name, saved, cur_dir, home in reversed(back):
+        src = os.path.join(cur_dir, saved)
+        if not os.path.exists(src):
+            continue
         try:
-            if os.path.exists(src) and not os.path.exists(dst):
-                shutil.move(src, dst)
+            os.makedirs(home, exist_ok=True)
+            shutil.move(src, free_path(os.path.join(home, name)))
         except Exception:
+            stuck.append((name, cur_dir))
+
+    # 원본이 모두 돌아왔으면 만들다 만 병합 PDF 는 필요 없다
+    merged, archive_dir = entry.get('merged_file'), entry.get('archive_dir') or ''
+    if merged and not stuck:
+        try:
+            os.remove(os.path.join(archive_dir, merged))
+        except OSError:
             pass
-    shutil.rmtree(bdir, ignore_errors=True)
+    try:
+        os.rmdir(archive_dir)   # 비어 있을 때만 지워진다
+    except OSError:
+        pass
+    try:
+        os.rmdir(bdir)          # 되돌리지 못한 백업이 남아 있으면 지우지 않는다
+    except OSError:
+        pass
+    return stuck
 
 
 # ─────────────────────────────────────────────
@@ -308,7 +333,7 @@ def undo_entry(entry_id, log=None):
             moved_back = 0
             for mv in entry.get('moved', []):
                 name = mv.get('name', '')
-                src = os.path.join(mv.get('to', ''), name)
+                src = os.path.join(mv.get('to', ''), mv.get('saved_as') or name)
                 from_dir = mv.get('from', '') or work_dir
                 if not os.path.exists(src):
                     continue  # 사용자가 지웠거나 이미 없음

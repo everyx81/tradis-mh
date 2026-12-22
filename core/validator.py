@@ -110,7 +110,7 @@ def validate_mapping_amounts(mapping, directory):
                     # [Bug 5 수정] 이미 사용된 billing_item 건너뛰기
                     if idx in used_indices:
                         continue
-                    bi_name = bi.get('name', '').upper().replace(' ', '')
+                    bi_name = (bi.get('name') or '').upper().replace(' ', '')
                     for kw in search_kws:
                         if kw == bi_name:  # 정확 매칭
                             exact_bi = bi

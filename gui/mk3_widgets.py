@@ -1166,6 +1166,7 @@ class MK3MemoOnlyWidget(QWidget):
         
         self.init_ui()
         self._load_all_memos()
+        self.schedule_manager.register_memo_callback(self._on_memo_saved)
     
     def init_ui(self):
         layout = QVBoxLayout(self)
@@ -1317,7 +1318,8 @@ class MK3MemoOnlyWidget(QWidget):
         한쪽에서 수정한 내용을 다른 쪽이 낡은 편집기 내용으로 덮어쓰지 않도록
         표시 전환 시점에 호출한다.
         """
-        self.save_timer.stop()  # 재구성 중 낡은 내용이 저장되는 것 방지
+        self.save_all_memos()   # 고친 내용(아직 저장 전)만 먼저 저장
+        self.save_timer.stop()
         self.tab_widget.blockSignals(True)
         while self.tab_widget.count():
             w = self.tab_widget.widget(0)
@@ -1356,6 +1358,16 @@ class MK3MemoOnlyWidget(QWidget):
         """저장된 모든 메모 로드"""
         memos = self.schedule_manager.list_memos()
         
+        if not memos and self.schedule_manager.load_failed:
+            # 못 읽은 것이지 메모가 없는 것이 아니다 — 새 메모를 만들지 않는다
+            editor = self._create_memo_editor()
+            editor.blockSignals(True)
+            editor.setPlainText(self.schedule_manager.load_notice)
+            editor.blockSignals(False)
+            editor.setReadOnly(True)
+            self.tab_widget.addTab(editor, "읽기 실패")
+            return
+
         if not memos:
             # 메모가 없으면 기본 메모 하나 생성
             self._add_new_memo()
@@ -1461,39 +1473,57 @@ class MK3MemoOnlyWidget(QWidget):
                 self.schedule_manager.update_memo(memo_id, title=new_name)
     
     def _on_tab_changed(self, index: int):
-        """탭 변경 시 저장"""
-        self._save_current_memo()
+        """탭 변경 시 저장 (이 시점의 현재 탭은 이미 새 탭 — 떠난 메모까지 저장된다)"""
+        self.save_all_memos()
     
     def _on_text_changed(self):
-        """텍스트 변경 시 저장 타이머 시작"""
+        """텍스트 변경 시 '고침' 표시 + 저장 타이머 시작"""
+        editor = self.sender()
+        if not isinstance(editor, QTextEdit):
+            editor = self.tab_widget.currentWidget()
+        if editor is not None:
+            editor.setProperty("dirty", True)
         self.save_timer.start()
     
     def _save_current_memo(self):
-        """현재 활성 메모 저장"""
-        index = self.tab_widget.currentIndex()
-        if index < 0:
-            return
-        
-        editor = self.tab_widget.widget(index)
-        if not isinstance(editor, QTextEdit) or editor.property("ai_busy"):
-            return
+        """저장 타이머 만료 시 호출"""
+        self.save_all_memos()
 
-        memo_id = editor.property("memo_id")
-        if memo_id:
-            content = editor.toPlainText()
-            title = self.tab_widget.tabText(index).replace('🔒 ', '')
-            self.schedule_manager.update_memo(memo_id, title=title, content=content)
+    def save_all_memos(self) -> bool:
+        """사용자가 고친 메모만 저장한다. 모두 저장되면 True.
 
-    def save_all_memos(self):
-        """모든 메모 강제 저장 (앱 종료 시 호출)"""
+        같은 저장소를 일정 탭과 메모 트레이가 함께 쓰므로, 고치지 않은 편집기의
+        (낡았을 수 있는) 내용을 저장하면 다른 쪽에서 고친 내용이 되돌아간다.
+        이름은 바꿀 때 바로 저장되므로 여기서 다루지 않는다.
+        """
+        all_saved = True
         for i in range(self.tab_widget.count()):
             editor = self.tab_widget.widget(i)
-            if isinstance(editor, QTextEdit) and not editor.property("ai_busy"):
-                memo_id = editor.property("memo_id")
-                if memo_id:
-                    content = editor.toPlainText()
-                    title = self.tab_widget.tabText(i).replace('🔒 ', '')
-                    self.schedule_manager.update_memo(memo_id, title=title, content=content)
+            if not isinstance(editor, QTextEdit) or editor.property("ai_busy"):
+                continue
+            memo_id = editor.property("memo_id")
+            if not memo_id or not editor.property("dirty"):
+                continue
+            if self.schedule_manager.update_memo(memo_id, content=editor.toPlainText()):
+                editor.setProperty("dirty", False)
+            else:
+                all_saved = False   # 다음 저장 때 다시 시도
+        return all_saved
+
+    def _on_memo_saved(self, memo_id, content):
+        """다른 화면에서 저장된 메모를 반영 (이쪽에서 고치는 중인 편집기는 그대로 둔다)"""
+        try:
+            for i in range(self.tab_widget.count()):
+                editor = self.tab_widget.widget(i)
+                if (not isinstance(editor, QTextEdit) or editor.property("memo_id") != memo_id
+                        or editor.property("dirty") or editor.property("ai_busy")):
+                    continue
+                if editor.toPlainText() != content:
+                    editor.blockSignals(True)
+                    editor.setPlainText(content)
+                    editor.blockSignals(False)
+        except RuntimeError:
+            pass   # 위젯이 이미 정리된 뒤 도착
     
     def _show_tab_context_menu(self, position):
         """탭 우클릭 메뉴 (잠금/해제)"""
@@ -1566,7 +1596,8 @@ class MK3MemoOnlyWidget(QWidget):
         
         # UI 피드백 — 자리표시 문구가 textChanged → 자동 저장으로 실제 메모를 덮어쓰던 결함:
         # 신호를 막고 넣고, 저장 타이머를 멈추고, 완료 전까지 이 편집기는 저장 대상에서 제외
-        original_text = content
+        original_text = editor.toPlainText()
+        self.save_all_memos()   # 정리 전에 고친 내용을 먼저 저장
         self.save_timer.stop()
         editor.blockSignals(True)
         editor.setPlainText("AI가 정리 중...")

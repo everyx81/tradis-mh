@@ -250,6 +250,24 @@ def _cleanup_empty_marked_folders(parent, folders):
                 parent.emit_log(f"[폴더 정리 실패] {os.path.basename(folder)}: {e}")
 
 
+def _recycle_files(paths):
+    """파일을 휴지통으로 옮긴다. (옮긴 목록, 남은 목록, 사용자가 취소했는지) 반환."""
+    from .file_browser import move_to_recycle_bin
+    targets = [p for p in paths if os.path.exists(p)]
+    if not targets:
+        return [], [], False
+    move_to_recycle_bin(targets)
+    left = [p for p in targets if os.path.exists(p)]
+    return [p for p in targets if p not in left], left, move_to_recycle_bin.aborted
+
+
+def _forget_marking(parent, text_id):
+    """합치기·폴더 정리가 끝난 카드의 '추가 파일' 기억을 지운다."""
+    marked = getattr(parent, 'marked_data', None)
+    if marked is not None:
+        marked.pop(text_id, None)
+
+
 class CardMemoField(QWidget):
     """그룹 카드 헤더의 한 줄 메모 (v1.1.75).
 
@@ -450,9 +468,11 @@ class GroupCard(GlassFrame):
             + sorted(f for f in self.unclassified if f and not is_merge_excluded_file(f))
         )
 
-        # 마킹 데이터 로드 (팝업에서 마킹한 파일)
-        if hasattr(parent_widget, 'marked_data') and text_id in parent_widget.marked_data:
-            self.marked_files = list(parent_widget.marked_data[text_id])
+        # 사용자가 이 카드에 추가해 둔 파일 복원 — 재스캔하면 카드가 새로 만들어진다
+        _saved = getattr(parent_widget, 'marked_data', {}).get(text_id)
+        if _saved:
+            self.marked_files = [dict(mf) for mf in _saved['files']]
+            self.marked_folders_to_cleanup = list(_saved['folders'])
 
         self.init_ui()
 
@@ -1276,20 +1296,12 @@ class GroupCard(GlassFrame):
         msg += "\n".join(f"  • {f}" for f in all_files[:10])
         if len(all_files) > 10:
             msg += f"\n  ... 외 {len(all_files) - 10}개"
-        msg += "\n\n이 작업은 되돌릴 수 없습니다. 계속하시겠습니까?"
+        msg += "\n\n휴지통으로 옮기며, 휴지통에서 되살릴 수 있습니다. 계속하시겠습니까?"
         if not JarvisMessageBox.question(self, "카드 전체 삭제 확인", msg):
             return
         # 삭제 실행
-        deleted = []
-        failed = []
-        for f in all_files:
-            fp = os.path.join(self.directory, f)
-            try:
-                if os.path.exists(fp):
-                    os.remove(fp)
-                    deleted.append(f)
-            except Exception as e:
-                failed.append((f, str(e)))
+        deleted, failed, aborted = _recycle_files(
+            [os.path.join(self.directory, f) for f in all_files])
         try:
             self.parent_widget.emit_log(
                 f"[카드 삭제] {self.text_id} — {len(deleted)}개 삭제, {len(failed)}개 실패"
@@ -1301,10 +1313,11 @@ class GroupCard(GlassFrame):
             self.parent_widget.rename_trigger_signal.emit()
         except Exception:
             pass
-        if failed:
+        if failed and not aborted:
             JarvisMessageBox.warning(
                 self, "일부 삭제 실패",
-                f"{len(failed)}개 파일 삭제 실패:\n" + "\n".join(f"  • {n}: {e}" for n, e in failed[:5])
+                f"{len(failed)}개 파일을 옮기지 못했습니다 (사용 중일 수 있음):\n"
+                + "\n".join(f"  • {os.path.basename(p)}" for p in failed[:5])
             )
 
     def toggle_collapse(self):
@@ -1820,6 +1833,10 @@ class GroupCard(GlassFrame):
                                             continue
                                         # 파일에 BL번호가 있으면서 현재 건과 다른 BL이면 제외
                                         _f_match = find_id_paren(f)
+                                        # 이름에 B/L 이 없으면 이 카드 소속(승인 포함)일 때만
+                                        # — 금액만 같은 서류는 제안 행에서 사용자가 정한다
+                                        if not _f_match and f not in docs.values():
+                                            continue
                                         if _f_match and _card_id:
                                             _f_id = normalize_id(_f_match.group(1).strip())
                                             if _f_id != _card_id:
@@ -3068,23 +3085,18 @@ class GroupCard(GlassFrame):
             preview += f"\n  ... 외 {len(names) - 5}개"
         if not JarvisMessageBox.question(
             self, "삭제 확인",
-            f"선택한 {len(items)}개 파일을 삭제할까요?\n\n{preview}"
+            f"선택한 {len(items)}개 파일을 휴지통으로 옮길까요?\n\n{preview}"
         ):
             return
-        failed = []
-        for item in list(items):
-            path = item.data(Qt.ItemDataRole.UserRole)
-            name = os.path.basename(path)
-            try:
-                os.remove(path)
-                self.parent_widget.emit_log(f"[파일 삭제] {name}")
-            except Exception as e:
-                failed.append((name, str(e)))
+        deleted, failed, aborted = _recycle_files(
+            [it.data(Qt.ItemDataRole.UserRole) for it in items])
+        for path in deleted:
+            self.parent_widget.emit_log(f"[파일 삭제] {os.path.basename(path)}")
         self.parent_widget.rename_trigger_signal.emit()
-        if failed:
-            msg = f"일부 삭제 실패 ({len(failed)}개):\n"
-            for n, e in failed[:5]:
-                msg += f"  • {n}: {e}\n"
+        if failed and not aborted:
+            msg = f"{len(failed)}개 파일을 옮기지 못했습니다 (사용 중일 수 있음):\n"
+            for path in failed[:5]:
+                msg += f"  • {os.path.basename(path)}\n"
             JarvisMessageBox.warning(self, "삭제 실패", msg)
 
     def _fl_open_file_item(self, item):
@@ -3312,13 +3324,14 @@ class GroupCard(GlassFrame):
 
     def _fl_delete_by_path(self, path, name):
         """파일 삭제 + 카드 재스캔"""
-        if JarvisMessageBox.question(self, "삭제 확인", f"'{name}' 파일을 삭제할까요?"):
-            try:
-                os.remove(path)
-                self.parent_widget.emit_log(f"[파일 삭제] {name}")
-                self.parent_widget.rename_trigger_signal.emit()
-            except Exception as e:
-                JarvisMessageBox.warning(self, "삭제 실패", str(e))
+        if JarvisMessageBox.question(self, "삭제 확인", f"'{name}' 파일을 휴지통으로 옮길까요?"):
+            _deleted, failed, aborted = _recycle_files([path])
+            if failed:
+                if not aborted:
+                    JarvisMessageBox.warning(self, "삭제 실패", "파일을 옮기지 못했습니다 (사용 중일 수 있음).")
+                return
+            self.parent_widget.emit_log(f"[파일 삭제] {name}")
+            self.parent_widget.rename_trigger_signal.emit()
 
     def _refresh_marking_display(self):
         """마킹된 파일 목록을 카드에 표시/갱신"""
@@ -3468,15 +3481,29 @@ class GroupCard(GlassFrame):
                         f"[폴더 마킹] {os.path.basename(path)} ({folder_added}개 파일 추가)"
                     )
 
+        self._remember_marking()
         if added_count:
             self._refresh_marking_display()
             self._run_amount_validation()
 
+    def _remember_marking(self):
+        """추가 파일 목록을 메인 창에 보관 (합치기가 성공할 때까지 유지)."""
+        store = getattr(self.parent_widget, 'marked_data', None)
+        if store is None:
+            return
+        if self.marked_files or self.marked_folders_to_cleanup:
+            store[self.text_id] = {
+                'files': [dict(mf) for mf in self.marked_files],
+                'folders': list(self.marked_folders_to_cleanup),
+            }
+        else:
+            store.pop(self.text_id, None)
     
     def _remove_marking_file(self, index):
         """마킹 파일 제거"""
         if 0 <= index < len(self.marked_files):
             removed = self.marked_files.pop(index)
+            self._remember_marking()
             self.parent_widget.emit_log(f"[마킹 제거] {removed['name']}")
             self._refresh_marking_display()
             self._run_amount_validation()
@@ -3585,6 +3612,8 @@ class GroupCard(GlassFrame):
                                            export_docs_root=export_docs_root, marked_files=marked,
                                            merge_verify_callback=_merge_verify_cb,
                                            archive_only=True)
+            if success:
+                _forget_marking(parent, _bl_id)   # 실패·취소면 남겨 새 카드에서 복원
             parent.merge_complete_signal.emit()
             # 첨부 파일 이동 실패 알림
             failed_attached = getattr(self.renamer, 'last_failed_attached', [])
@@ -3598,9 +3627,6 @@ class GroupCard(GlassFrame):
         threading.Thread(target=run_archive, daemon=True).start()
         _collect_note = "" if log_prefix in ("수출", "반송") else " + 관련 파일 수집"
         parent.emit_log(f"[{log_prefix}] {self.text_id} 폴더 정리{_collect_note} 중... (마킹 {len(marked)}개)")
-        # 마킹 데이터 정리
-        if hasattr(parent, 'marked_data') and self.text_id in parent.marked_data:
-            del parent.marked_data[self.text_id]
         try:
             self.cleanup()
         except Exception:
@@ -3778,6 +3804,7 @@ class GroupCard(GlassFrame):
                 if not p or not os.path.exists(p):
                     if mf_ref in self.marked_files:
                         self.marked_files.remove(mf_ref)
+            self._remember_marking()
             dlg.accept()
 
         btn_ok.clicked.connect(on_ok)
@@ -3857,6 +3884,8 @@ class GroupCard(GlassFrame):
             success = self.renamer.execute_merge_task(_target_dir, output_name, final_files,
                                            export_docs_root=export_docs_root, marked_files=marked,
                                            merge_verify_callback=_merge_verify_callback)
+            if success:
+                _forget_marking(parent, _bl_id)   # 실패·취소면 남겨 새 카드에서 복원
             parent.merge_complete_signal.emit()
             # 첨부 파일 이동 실패 알림
             failed_attached = getattr(self.renamer, 'last_failed_attached', [])
@@ -3871,9 +3900,6 @@ class GroupCard(GlassFrame):
         threading.Thread(target=run_merge, daemon=True).start()
 
         parent.emit_log(f"Merging {len(final_files)} files...")
-        # 마킹 데이터 정리
-        if marked and hasattr(parent, 'marked_data') and self.text_id in parent.marked_data:
-            del parent.marked_data[self.text_id]
         try:
             self.cleanup()
         except Exception:
@@ -3995,17 +4021,30 @@ class GroupCard(GlassFrame):
                     res = validate_mapping_amounts(self.mapping, self.directory)
                 except Exception as e:
                     print("validator error:", e)
-                    res = {}
+                    res = {'error': str(e) or type(e).__name__}
                 self.result_ready.emit(res)
 
         # NA 항목 제외한 매핑으로 검증 (월납업체/징수형태별)
         self._validator_worker = ValidatorWorker(list(validation_mapping), self.directory)
         keep_thread_alive(self._validator_worker)
 
+        def _mark_failed(reason):
+            """검증을 끝내지 못했으면 '완료' 로 보이지 않게 한다."""
+            try:
+                self._validation_status = 'yellow'
+                self._set_warning("yellow", "금액 검증 실패 — 금액을 직접 확인해 주세요")
+                self._update_status_badge()
+                self.parent_widget.emit_log(f"[금액 검증 실패] {self.text_id}: {reason}")
+            except RuntimeError:
+                pass
+
         def _on_validated(res):
             try:
-                item_all = res.get('item_all_matched', True)
-                sum_matched = res.get('sum_matched', True)
+                if res.get('error'):
+                    _mark_failed(res['error'])
+                    return
+                item_all = res.get('item_all_matched', False)
+                sum_matched = res.get('sum_matched', False)
                 details = res.get('item_details', [])
                 sum_items = res.get('sum_items', 0)
                 sum_files = res.get('sum_files', 0)
@@ -4037,9 +4076,10 @@ class GroupCard(GlassFrame):
                     self._validation_status = 'red'
                 # 금액 검증 결과에 따라 상태 배지 갱신 (파일 누락도 _compute_status에서 반영)
                 self._update_status_badge()
-            except Exception:
-                # 카드가 이미 삭제된 뒤 늦게 도착한 결과(RuntimeError) 등은 무시
-                pass
+            except RuntimeError:
+                pass   # 카드가 이미 삭제된 뒤 늦게 도착한 결과
+            except Exception as e:
+                _mark_failed(str(e) or type(e).__name__)
 
         self._validator_worker.result_ready.connect(_on_validated)
         self._validator_worker.start()
@@ -4565,6 +4605,38 @@ class JarvisInputDialog(QDialog):
         return value, ok
 
 
+def parse_mail_addresses(text):
+    """'이름 <주소>, 주소; 주소' → ([(이름, 주소)], [잘못된 항목]).
+
+    쉼표로만 자르면 "홍길동, 팀장" <a@b.com> 처럼 이름에 쉼표가 든 주소가 깨진다.
+    """
+    import re
+    from email.utils import getaddresses
+    # 세미콜론도 구분자로 허용하고, 끝·중간의 빈 항목은 버린다 (따옴표 안은 건드리지 않음)
+    items, buf, quoted = [], '', False
+    for ch in (text or ''):
+        if ch == '"':
+            quoted = not quoted
+        if ch in ',;\n' and not quoted:
+            items.append(buf.strip())
+            buf = ''
+        else:
+            buf += ch
+    items.append(buf.strip())
+    good, bad, seen = [], [], set()
+    for item in items:
+        if not item:
+            continue
+        parsed = getaddresses([item])
+        name, addr = parsed[0] if len(parsed) == 1 else ('', '')
+        if not re.fullmatch(r'[^@\s,;<>"]+@[^@\s,;<>"]+\.[^@\s,;<>"]+', addr or ''):
+            bad.append(item)
+        elif addr.lower() not in seen:
+            seen.add(addr.lower())
+            good.append((name, addr))
+    return good, bad
+
+
 class SendMailDialog(QDialog):
     """메일 발송 다이얼로그"""
     
@@ -4585,6 +4657,8 @@ class SendMailDialog(QDialog):
         self.references = references
         self.recipient_name = recipient_name
         self.recipient_title = recipient_title
+        self._sending = False   # 발송 중 — 다시 누르기·닫기 차단
+        self._sent = False      # 발송 끝남 — 어떻게 닫아도 '발송함' 으로 처리
 
         self.init_ui()
         self._load_mail_settings()
@@ -4689,7 +4763,9 @@ class SendMailDialog(QDialog):
         # 본문
         layout.addWidget(QLabel("내용:"))
         self.text_body = QTextEdit()
-        self.text_body.setText(self.body)
+        self.text_body.setPlainText(self.body)
+        self._initial_body = self.text_body.toPlainText()
+        self.text_body.textChanged.connect(self._on_body_changed)
         self.text_body.setMaximumHeight(180)
         layout.addWidget(self.text_body)
         
@@ -4767,7 +4843,7 @@ class SendMailDialog(QDialog):
         btn_layout.setSpacing(8)
 
         # 수동 발송 — 서버 연결이 안 될 때 웹메일에 직접 붙여 보낼 수 있게 복사·열기만 한다
-        btn_manual = QPushButton("수동 발송")
+        btn_manual = self.btn_manual = QPushButton("수동 발송")
         btn_manual.setFixedSize(96, 36)
         btn_manual.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_manual.setToolTip("서식 본문을 복사하고 첨부 폴더와 웹메일을 엽니다 (발송은 웹메일에서 직접)")
@@ -4789,7 +4865,7 @@ class SendMailDialog(QDialog):
         btn_layout.addWidget(btn_manual)
         btn_layout.addStretch()
 
-        btn_cancel = QPushButton("취소")
+        btn_cancel = self.btn_cancel = QPushButton("취소")
         btn_cancel.setFixedSize(96, 36)
         btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_cancel.setStyleSheet(f"""
@@ -4809,7 +4885,7 @@ class SendMailDialog(QDialog):
         btn_cancel.clicked.connect(self.reject)
         btn_layout.addWidget(btn_cancel)
 
-        btn_send = QPushButton("메일 발송")
+        btn_send = self.btn_send = QPushButton("메일 발송")
         btn_send.setFixedSize(110, 36)
         btn_send.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_send.setStyleSheet(f"""
@@ -4912,6 +4988,39 @@ class SendMailDialog(QDialog):
         else:
             super().keyPressEvent(event)
 
+    def reject(self):
+        """취소·ESC·창 닫기. 발송 중에는 닫지 않고, 이미 나간 메일은 취소로 처리하지 않는다."""
+        if self._sending:
+            return
+        if self._sent:
+            self.accept()
+            return
+        super().reject()
+
+    def _set_sending(self, sending):
+        self._sending = sending
+        for btn in (self.btn_send, self.btn_cancel, self.btn_manual):
+            btn.setEnabled(not sending)
+
+    def _on_body_changed(self):
+        """서식 본문(보고서)을 창에서 고치면 고친 글자 그대로 발송된다는 것을 알린다."""
+        if not self.html_body or self._sending or self._sent:
+            return
+        if self._body_edited():
+            self.lbl_status.setText("본문을 고쳐서, 표 서식 없이 고친 글자 그대로 발송됩니다")
+            self.lbl_status.setStyleSheet("color: #e9ab2b; font-size: 9pt;")
+        else:
+            self.lbl_status.setText("")
+
+    def _body_edited(self):
+        return self.text_body.toPlainText() != self._initial_body
+
+    def _compose_html(self):
+        """발송할 HTML 본문. 준비된 서식 본문은 창에서 고치지 않았을 때만 쓴다."""
+        if self.html_body and not self._body_edited():
+            return self._append_signature_to_html(self.html_body)
+        return self._build_html_with_signature(self.text_body.toPlainText())
+
     def _update_greeting_line(self):
         """이름/직책 변경 시 본문 첫 줄 업데이트"""
         name = self.input_name.text().strip()
@@ -4928,7 +5037,7 @@ class SendMailDialog(QDialog):
                 lines[0] = f"안녕하세요 {name}님!!"
             else:
                 lines[0] = "안녕하세요"
-            self.text_body.setText('\n'.join(lines))
+            self.text_body.setPlainText('\n'.join(lines))
 
     def _load_mail_settings(self):
         """저장된 메일 설정 로드"""
@@ -4985,7 +5094,8 @@ class SendMailDialog(QDialog):
     def _build_html_with_signature(self, plain_text: str) -> str:
         """텍스트 본문을 HTML로 변환하고 HAEDO 서명 추가"""
         # 텍스트를 HTML 단락으로 변환
-        paragraphs = plain_text.split('\n\n')
+        from html import escape
+        paragraphs = escape(plain_text, quote=False).split('\n\n')
         html_body_parts = []
         for p in paragraphs:
             lines = p.strip().replace('\n', '<br>')
@@ -5007,10 +5117,7 @@ class SendMailDialog(QDialog):
         (2) 메일에 첨부로 실리던 로고 그림은 뺀다(웹메일에서는 따라가지 못한다).
         """
         import re
-        if self.html_body:
-            html = self._append_signature_to_html(self.html_body)
-        else:
-            html = self._build_html_with_signature(self.text_body.toPlainText())
+        html = self._compose_html()
         html = re.sub(r'<img[^>]*cid:haedo_logo[^>]*>', '', html, flags=re.IGNORECASE)
         m = re.search(r'<body([^>]*)>(.*)</body>', html, flags=re.IGNORECASE | re.DOTALL)
         if m:
@@ -5049,7 +5156,21 @@ class SendMailDialog(QDialog):
             self.lbl_status.setStyleSheet("color: #fa6863; font-size: 9pt;")
 
     def _send_mail(self):
-        """메일 발송"""
+        """발송 버튼 — 발송이 끝날 때까지 한 번만 실행되게 한다."""
+        if self._sending or self._sent:
+            return
+        self._set_sending(True)
+        try:
+            self._do_send_mail()
+        finally:
+            if not self._sent:
+                # 멈춰 있던 동안 쌓인 클릭을 버튼이 잠긴 상태에서 먼저 흘려보낸 뒤 푼다
+                QApplication.processEvents()
+                self._set_sending(False)
+            else:
+                self._sending = False
+
+    def _do_send_mail(self):
         import smtplib
         import imaplib
         from email.mime.text import MIMEText
@@ -5057,13 +5178,19 @@ class SendMailDialog(QDialog):
         from email.mime.base import MIMEBase
         from email.mime.image import MIMEImage
         from email import encoders
+        from email.utils import formataddr
 
-        to_addr = self.input_to.text().strip()
-        cc_addr = self.input_cc.text().strip()
+        to_list, to_bad = parse_mail_addresses(self.input_to.text())
+        cc_list, cc_bad = parse_mail_addresses(self.input_cc.text())
         subject = self.input_subject.text().strip()
         body = self.text_body.toPlainText()
 
-        if not to_addr:
+        if to_bad or cc_bad:
+            self.lbl_status.setText(f"❌ 메일 주소를 확인해 주세요: {', '.join(to_bad + cc_bad)}")
+            self.lbl_status.setStyleSheet("color: #ff6666; font-size: 9pt;")
+            return
+
+        if not to_list:
             self.lbl_status.setText("❌ 받는 사람을 입력하세요")
             self.lbl_status.setStyleSheet("color: #ff6666; font-size: 9pt;")
             return
@@ -5073,6 +5200,7 @@ class SendMailDialog(QDialog):
             self.lbl_status.setStyleSheet("color: #ff6666; font-size: 9pt;")
             return
 
+        data_started = False   # 본문 전송까지 갔는지 — 그 뒤의 끊김은 실제 발송 여부를 알 수 없다
         try:
             self.lbl_status.setText("📤 발송 중...")
             self.lbl_status.setStyleSheet("color: #00ffff; font-size: 9pt;")
@@ -5086,9 +5214,9 @@ class SendMailDialog(QDialog):
             sender_address = f"{user_id}@ihaedo.com"
 
             msg['From'] = f'"최명헌" <{sender_address}>'
-            msg['To'] = to_addr
-            if cc_addr:
-                msg['Cc'] = cc_addr
+            msg['To'] = ', '.join(formataddr(a) for a in to_list)
+            if cc_list:
+                msg['Cc'] = ', '.join(formataddr(a) for a in cc_list)
             msg['Subject'] = subject
 
             # In-Reply-To / References 헤더 (스레드 연결)
@@ -5108,13 +5236,7 @@ class SendMailDialog(QDialog):
             msg_alt.attach(part_text)
 
             # HTML 본문 (서명 포함)
-            if self.html_body:
-                # 전달받은 HTML 본문이 있으면 그대로 사용 + 서명 추가
-                html_content = self._append_signature_to_html(self.html_body)
-            else:
-                # 없으면 텍스트를 HTML로 변환 + 서명 추가
-                html_content = self._build_html_with_signature(body)
-            part_html = MIMEText(html_content, 'html', 'utf-8')
+            part_html = MIMEText(self._compose_html(), 'html', 'utf-8')
             msg_alt.attach(part_html)
 
             # HAEDO 로고 인라인 이미지
@@ -5149,20 +5271,31 @@ class SendMailDialog(QDialog):
 
             # SMTP SSL 발송 (포트 465)
             # 받는 사람 목록 (To + CC)
-            recipients = [addr.strip() for addr in to_addr.split(',') if addr.strip()]
-            if cc_addr:
-                recipients.extend([addr.strip() for addr in cc_addr.split(',') if addr.strip()])
-            
-            with smtplib.SMTP_SSL(self.smtp_server, self.smtp_port, timeout=20) as server:
+            recipients = list(dict.fromkeys(addr for _n, addr in to_list + cc_list))
+
+            server = smtplib.SMTP_SSL(self.smtp_server, self.smtp_port, timeout=20)
+            try:
                 # CRAM-MD5 를 피해 PLAIN/LOGIN 으로 로그인 (core.utils.smtp_login 설명 참조)
                 from core.utils import smtp_login
                 smtp_login(server, self.smtp_user, self.smtp_password)
+
+                _send_data = server.data
+                def _tracked_data(payload):
+                    nonlocal data_started
+                    data_started = True
+                    return _send_data(payload)
+                server.data = _tracked_data
                 refused = server.sendmail(self.smtp_user, recipients, msg.as_string())
-            if refused:
-                # 일부 받는 사람만 거부된 경우 — 발송은 됐지만 누가 빠졌는지 남긴다
-                self._log_to_parent(f"[메일] 일부 수신자 거부: {', '.join(refused)}")
+                self._sent = True   # 여기부터는 무슨 일이 있어도 '발송됨'
+            finally:
+                # 접속 종료 인사(QUIT) 오류를 발송 실패로 보고하면 같은 메일을 또 보내게 된다
+                try:
+                    server.quit()
+                except Exception:
+                    server.close()
 
             # 보낸메일함에 IMAP 저장
+            sent_saved = False
             try:
                 imap = imaplib.IMAP4_SSL(self.smtp_server, 993, timeout=20)
                 imap.login(self.smtp_user, self.smtp_password)
@@ -5178,19 +5311,41 @@ class SendMailDialog(QDialog):
                         break
                 if sent_folder:
                     imap.append(sent_folder, "\\Seen", None, msg.as_bytes())
+                    sent_saved = True
                     print(f"[메일] 보낸메일함 저장 완료: {sent_folder}")
                 else:
                     print("[메일] 보낸메일함 폴더를 찾지 못함")
                 imap.logout()
             except Exception as e:
                 print(f"[메일] 보낸메일함 저장 실패: {e}")  # 발송은 성공
+            if not sent_saved:
+                self._log_to_parent("[메일] 발송은 됐으나 보낸메일함에 저장하지 못했습니다.")
 
-            self.lbl_status.setText("✅ 발송 완료!")
+            self.lbl_status.setText("✅ 발송 완료!" if sent_saved
+                                    else "✅ 발송 완료 (보낸메일함에는 저장하지 못함)")
             self.lbl_status.setStyleSheet("color: #59c886; font-size: 9pt;")
-            QTimer.singleShot(1000, self.accept)
+            if refused:
+                # 일부 받는 사람만 거부된 경우 — 발송은 됐지만 누가 빠졌는지 알린다
+                self._log_to_parent(f"[메일] 일부 수신자 거부: {', '.join(refused)}")
+                JarvisMessageBox.warning(
+                    self, "일부 받는 사람에게 전달되지 않음",
+                    "메일은 발송됐지만 아래 주소는 메일 서버가 거부했습니다.\n\n"
+                    + "\n".join(f"  • {a}" for a in refused))
+            self._close_timer = QTimer(self)
+            self._close_timer.setSingleShot(True)
+            self._close_timer.timeout.connect(self.accept)
+            self._close_timer.start(1000)
 
         except Exception as e:
-            self.lbl_status.setText(f"❌ 발송 실패: {str(e)}")
+            rejected = isinstance(e, smtplib.SMTPResponseException)   # 서버가 분명히 거절함
+            if self._sent:
+                self.lbl_status.setText("✅ 발송 완료 — 이후 처리 중 오류가 있었습니다. 창을 닫아 주세요")
+                self.btn_cancel.setEnabled(True)
+            elif data_started and not rejected:
+                self.lbl_status.setText("⚠️ 발송 도중 연결이 끊겨 실제로 나갔는지 알 수 없습니다.\n"
+                                        "다시 보내기 전에 받는 분께 도착했는지 확인해 주세요.")
+            else:
+                self.lbl_status.setText(f"❌ 발송 실패: {str(e)}")
             self.lbl_status.setStyleSheet("color: #fa6863; font-size: 9pt;")
             # 사유가 창에만 보이고 사라지면 나중에 원인을 볼 수 없다 → 로그 파일에도 기록
             self._log_to_parent(f"[메일] 발송 실패: {type(e).__name__}: {e}")

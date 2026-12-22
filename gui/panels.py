@@ -25,7 +25,7 @@ class FileManagerWidget(QWidget):
     # Signal for thread-safe UI refresh after export/import
     search_result_signal = pyqtSignal(list)  # Everything 검색 결과 전달용 시그널
     search_error_signal = pyqtSignal(str)    # 검색 오류 (스레드 → 메인, singleShot 람다는 실행 안 됨)
-    quick_export_complete_signal = pyqtSignal(int, list, list, list)  # (count, duplicates, moved_folders, moved_dst_paths)
+    quick_export_complete_signal = pyqtSignal(int, list, list, list, list, list)  # (count, duplicates, moved_folders, moved_dst_paths, failed, renamed)
     tab_changed_signal = pyqtSignal(int, str)  # (탭 인덱스, 탭 이름) - 메인 콘텐츠 전환용
     
     # ReadyKorea 자동화 버튼 시그널
@@ -1684,6 +1684,8 @@ class FileManagerWidget(QWidget):
             self.list_widget.addItem(item)
 
     def _quick_export_to(self, mode):
+        if getattr(self, '_quick_moving', False):
+            return   # 이동이 끝나기 전에 다시 누르면 같은 폴더를 두 번 옮기게 된다
         root = self.archiver.import_root if mode == 'import' else self.archiver.export_root
         if not root:
              JarvisMessageBox.warning(self, "오류", f"{'가져오기' if mode == 'import' else '내보내기'} 경로가 설정되지 않았습니다!")
@@ -1814,10 +1816,36 @@ class FileManagerWidget(QWidget):
                 remaining_new.append((src_path, folder_name))
         new_folders = remaining_new
 
+        from core.safe_move import merge_folder, SourceLeftError
+        duplicates = []
+        moved_dst_paths = []
+        failed = []     # [(폴더명, 사유)] — 완료 창에 표시
+        renamed = []    # ["폴더/파일"] — 서버에 다른 내용의 같은 이름이 있어 번호를 붙인 파일
+
+        def _merge_into(src_path, folder_name, existing_full, tag):
+            """기존 서버 폴더에 병합 (기존 파일은 덮어쓰지 않는다). 옮겼으면 1, 아니면 0."""
+            try:
+                try:
+                    merged, numbered = merge_folder(src_path, existing_full)
+                except SourceLeftError as e:
+                    merged, numbered = e.copied, e.renamed
+                    failed.append((folder_name, str(e)))
+                    self.emit_log(f" -> [{tag}] {folder_name}: {e}")
+                for _old, new_name in numbered:
+                    renamed.append(f"{folder_name} / {new_name}")
+                    self.emit_log(f" -> [{tag}] 같은 이름의 다른 파일이 있어 번호를 붙임: {new_name}")
+                moved_dst_paths.append(existing_full)
+                self.emit_log(f" -> [{tag} 완료] {folder_name} -> "
+                              f"{os.path.basename(os.path.dirname(existing_full))}/"
+                              f"{os.path.basename(existing_full)} ({merged}개 파일)")
+                return 1
+            except Exception as e:
+                failed.append((folder_name, str(e)))
+                self.emit_log(f" -> [{tag} 실패] {folder_name}: {e}")
+                return 0
+
         def run_move():
             count = 0
-            duplicates = []
-            moved_dst_paths = []
             self.emit_log(f"[{mode.upper()} 이동 시작] 대상: {len(valid_folders)}개 폴더")
 
             # 새 폴더 이동
@@ -1830,10 +1858,10 @@ class FileManagerWidget(QWidget):
                 dst_parent = new_folder_dst.get(folder_name)
                 if not dst_parent:
                     dst_parent = os.path.join(root, comp)
-                    os.makedirs(dst_parent, exist_ok=True)
 
                 dst = os.path.join(dst_parent, fid)
                 try:
+                    os.makedirs(dst_parent, exist_ok=True)
                     if os.path.isdir(dst):
                         # 사전 검사와 이동 사이의 짧은 순간에 폴더가 생긴 경우의 최후 방어 —
                         # 그 안으로 중첩(BL/BL)되지 않게 폴더 이름 전체에 (n) 을 붙인다
@@ -1847,33 +1875,13 @@ class FileManagerWidget(QWidget):
                     moved_dst_paths.append(dst)
                     self._update_index_after_move(root, comp.replace("★", "").strip().upper(), os.path.basename(dst), dst_parent)
                     self.emit_log(f" -> [이동 성공] {folder_name} -> {os.path.basename(dst_parent)}/{fid}")
-                except Exception as e: self.emit_log(f" -> [이동 실패] {folder_name}: {e}")
+                except Exception as e:
+                    failed.append((folder_name, str(e)))
+                    self.emit_log(f" -> [이동 실패] {folder_name}: {e}")
 
             # 유사 회사 승인 폴더 이동 (기존 폴더에 병합)
             for src_path, folder_name, existing_full in similar_approved:
-                parts = folder_name.split('_')
-                comp = parts[0]
-                fid = "_".join(parts[1:])
-                try:
-                    merged = 0
-                    for item in os.listdir(src_path):
-                        src_item = os.path.join(src_path, item)
-                        dst_item = os.path.join(existing_full, item)
-                        if os.path.isfile(src_item):
-                            shutil.copy2(src_item, dst_item)
-                            merged += 1
-                        elif os.path.isdir(src_item):
-                            if os.path.exists(dst_item):
-                                shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
-                            else:
-                                shutil.copytree(src_item, dst_item)
-                            merged += 1
-                    shutil.rmtree(src_path)
-                    count += 1
-                    moved_dst_paths.append(existing_full)
-                    self.emit_log(f" -> [유사 병합] {folder_name} -> {os.path.basename(os.path.dirname(existing_full))}/{fid} ({merged}개 파일)")
-                except Exception as e:
-                    self.emit_log(f" -> [유사 병합 실패] {folder_name}: {e}")
+                count += _merge_into(src_path, folder_name, existing_full, "유사 병합")
 
             # 유사 회사 거부 폴더 이동 (새 폴더 생성)
             for src_path, folder_name in similar_new:
@@ -1881,9 +1889,9 @@ class FileManagerWidget(QWidget):
                 comp = parts[0]
                 fid = "_".join(parts[1:])
                 dst_parent = os.path.join(root, comp)
-                os.makedirs(dst_parent, exist_ok=True)
                 dst = os.path.join(dst_parent, fid)
                 try:
+                    os.makedirs(dst_parent, exist_ok=True)
                     if os.path.isdir(dst):
                         # 사전 검사와 이동 사이의 짧은 순간에 폴더가 생긴 경우의 최후 방어 —
                         # 그 안으로 중첩(BL/BL)되지 않게 폴더 이름 전체에 (n) 을 붙인다
@@ -1897,7 +1905,9 @@ class FileManagerWidget(QWidget):
                     moved_dst_paths.append(dst)
                     self._update_index_after_move(root, comp.replace("★", "").strip().upper(), os.path.basename(dst), dst_parent)
                     self.emit_log(f" -> [새 폴더] {folder_name} -> {comp}/{fid}")
-                except Exception as e: self.emit_log(f" -> [이동 실패] {folder_name}: {e}")
+                except Exception as e:
+                    failed.append((folder_name, str(e)))
+                    self.emit_log(f" -> [이동 실패] {folder_name}: {e}")
 
             # 중복 폴더 처리
             for src_path, folder_name, existing_full in dup_folders:
@@ -1905,26 +1915,7 @@ class FileManagerWidget(QWidget):
                 comp = parts[0]
                 fid = "_".join(parts[1:])
                 if dup_action == "merge":
-                    # 병합: 파일 단위로 복사 (동일 파일 덮어쓰기, 새 파일 추가)
-                    try:
-                        merged = 0
-                        for item in os.listdir(src_path):
-                            src_item = os.path.join(src_path, item)
-                            dst_item = os.path.join(existing_full, item)
-                            if os.path.isfile(src_item):
-                                shutil.copy2(src_item, dst_item)
-                                merged += 1
-                            elif os.path.isdir(src_item):
-                                # 하위 폴더는 통째로 병합 (copy2 는 디렉터리에 실패해 반쪽 병합으로 끝나던 결함)
-                                shutil.copytree(src_item, dst_item, dirs_exist_ok=True)
-                                merged += 1
-                        # 원본 폴더 삭제
-                        shutil.rmtree(src_path)
-                        count += 1
-                        moved_dst_paths.append(existing_full)
-                        self.emit_log(f" -> [병합 완료] {folder_name} ({merged}개 파일)")
-                    except Exception as e:
-                        self.emit_log(f" -> [병합 실패] {folder_name}: {e}")
+                    count += _merge_into(src_path, folder_name, existing_full, "병합")
                 else:
                     # 새 폴더로 생성: 폴더명(1), (2), ...
                     dst_parent = os.path.dirname(existing_full)
@@ -1942,13 +1933,35 @@ class FileManagerWidget(QWidget):
                         moved_dst_paths.append(new_dst)
                         self.emit_log(f" -> [새 폴더] {folder_name} -> {comp}/{new_fid}")
                     except Exception as e:
+                        failed.append((folder_name, str(e)))
                         self.emit_log(f" -> [새 폴더 실패] {folder_name}: {e}")
 
             import time
             time.sleep(0.3)
-            self.quick_export_complete_signal.emit(count, duplicates, valid_folders, moved_dst_paths)
+            return count
 
-        threading.Thread(target=run_move, daemon=True).start()
+        def run_and_report():
+            count = 0
+            try:
+                count = run_move()
+            except Exception as e:
+                failed.append(("이동 작업", str(e)))
+                self.emit_log(f"[이동 중단] {e}")
+            finally:
+                # 어떤 경우에도 완료 신호는 보낸다 (버튼 잠금 해제 + 결과 안내)
+                self.quick_export_complete_signal.emit(
+                    count, duplicates, valid_folders, moved_dst_paths, failed, renamed)
+
+        self._set_quick_moving(True)
+        threading.Thread(target=run_and_report, daemon=True).start()
+
+    def _set_quick_moving(self, moving):
+        """서버 이동 중에는 수입·수출 버튼을 잠근다."""
+        self._quick_moving = moving
+        for name in ('btn_to_import', 'btn_to_export'):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                btn.setEnabled(not moving)
 
     def _show_duplicate_merge_dialog(self, dup_names):
         """중복 폴더 발견 시 병합/새 폴더/취소 선택 다이얼로그
@@ -2002,7 +2015,9 @@ class FileManagerWidget(QWidget):
         else:
             return None
 
-    def _on_quick_export_complete(self, count, duplicates, moved_folders, moved_dst_paths=None):
+    def _on_quick_export_complete(self, count, duplicates, moved_folders, moved_dst_paths=None,
+                                  failed=None, renamed=None):
+        self._set_quick_moving(False)
         self.emit_log(f"[DEBUG] _on_quick_export_complete 호출됨: count={count}")
         for src_path, _ in moved_folders:
             if src_path in self.move_list_t1: self.move_list_t1.remove(src_path)
@@ -2012,9 +2027,18 @@ class FileManagerWidget(QWidget):
         if count > 0: msg = f"{count}개의 폴더를 성공적으로 이동했습니다."
         else: msg = "이동된 폴더가 없습니다."
         if duplicates: msg += f"\n\n[중복 대량 제외] {len(duplicates)}건"
+        if failed:
+            msg += f"\n\n확인이 필요한 폴더 {len(failed)}건 (원본은 그대로 있습니다)\n"
+            msg += "\n".join(f"  • {n}: {reason}" for n, reason in failed[:5])
+            if len(failed) > 5: msg += f"\n  ... 외 {len(failed) - 5}건"
+        if renamed:
+            msg += (f"\n\n서버에 이름은 같고 내용이 다른 파일이 있어 {len(renamed)}개에 번호를 붙였습니다\n")
+            msg += "\n".join(f"  • {n}" for n in renamed[:5])
+            if len(renamed) > 5: msg += f"\n  ... 외 {len(renamed) - 5}개"
         
         # JarvisMessageBox 커스텀 사용: 폴더 열기 버튼 추가
-        dlg = JarvisMessageBox(self, "작업 완료", msg, JarvisMessageBox.Information)
+        dlg = JarvisMessageBox(self, "일부 확인 필요" if failed else "작업 완료", msg,
+                               JarvisMessageBox.Warning if failed else JarvisMessageBox.Information)
         dlg.add_button("확인", "accept", "cyan")
         if moved_dst_paths and count > 0:
             dlg.add_button("폴더 열기", "open_folder", "orange")
@@ -3113,29 +3137,30 @@ class FileManagerWidget(QWidget):
                 subfolder_count = 0
             warning_msg = f"'{fn}' 폴더를 삭제하시겠습니까?"
             if file_count > 0 or subfolder_count > 0:
-                warning_msg += f"\n\n⚠️ 이 폴더에는 {file_count}개 파일, {subfolder_count}개 하위폴더가 있습니다.\n모두 삭제됩니다!"
+                warning_msg += f"\n\n⚠️ 이 폴더에는 {file_count}개 파일, {subfolder_count}개 하위폴더가 있습니다.\n모두 휴지통으로 옮깁니다."
         else:
             preview = "\n".join(f"  • {n}" for n, _ in valid[:5])
             if len(valid) > 5:
                 preview += f"\n  ... 외 {len(valid) - 5}개"
             warning_msg = (f"다음 {len(valid)}개 폴더를 삭제하시겠습니까?\n\n"
-                          f"{preview}\n\n⚠️ 이 작업은 되돌릴 수 없습니다.")
+                          f"{preview}\n\n휴지통으로 옮기며, 휴지통에서 되살릴 수 있습니다.")
 
         if not JarvisMessageBox.question(self, "폴더 삭제 확인", warning_msg):
             return
 
         # 삭제 실행
-        import shutil
+        from .file_browser import move_to_recycle_bin
         success_names = []
         failed = []  # [(name, error)]
         for fn, fp in valid:
-            try:
-                shutil.rmtree(fp)
+            if move_to_recycle_bin([fp]):
                 success_names.append(fn)
-                self.emit_log(f"[삭제 완료] 폴더 삭제됨: {fn}")
-            except Exception as e:
-                failed.append((fn, str(e)))
-                self.emit_log(f"[삭제 실패] {fn}: {e}")
+                self.emit_log(f"[삭제 완료] 폴더를 휴지통으로 옮김: {fn}")
+            elif move_to_recycle_bin.aborted:
+                self.emit_log(f"[삭제 취소] {fn}")
+            else:
+                failed.append((fn, "사용 중이거나 권한이 없습니다"))
+                self.emit_log(f"[삭제 실패] {fn}")
 
         # 결과 알림
         if failed:
@@ -3144,9 +3169,9 @@ class FileManagerWidget(QWidget):
                 msg += f"  • {fn}: {err}\n"
             JarvisMessageBox.warning(self, "일부 실패", msg)
         elif len(success_names) == 1:
-            JarvisMessageBox.information(self, "완료", f"'{success_names[0]}' 폴더가 삭제되었습니다.")
-        else:
-            JarvisMessageBox.information(self, "완료", f"{len(success_names)}개 폴더가 삭제되었습니다.")
+            JarvisMessageBox.information(self, "완료", f"'{success_names[0]}' 폴더를 휴지통으로 옮겼습니다.")
+        elif success_names:
+            JarvisMessageBox.information(self, "완료", f"{len(success_names)}개 폴더를 휴지통으로 옮겼습니다.")
 
         # 목록 갱신
         try:

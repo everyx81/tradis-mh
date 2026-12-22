@@ -108,7 +108,7 @@ class JarvisGUI(QMainWindow):
         self.archiver = Archiver(import_root="", export_root="", log_callback=self.emit_log)
         
         # 카드 [파일 추가] 버튼이 사용하는 첨부 데이터 저장소
-        self.marked_data = {}  # {invoice_id: [{'name': str, 'path': str, 'icon': str}, ...]}
+        self.marked_data = {}  # {카드 ID: {'files': [{'name','path','icon'}, ...], 'folders': [경로, ...]}}
         
         # ReadyKorea 자동화 초기화 (지연 로딩)
         self.rk_automation = None
@@ -923,6 +923,10 @@ class JarvisGUI(QMainWindow):
         # --- 공유 리소스 (라이선스 무관하게 항상 생성) ---
         from calendar_manager import LocalScheduleManager
         self.shared_schedule_manager = LocalScheduleManager()
+        if self.shared_schedule_manager.load_notice:
+            from gui.dialogs import JarvisMessageBox
+            _notice = self.shared_schedule_manager.load_notice
+            QTimer.singleShot(2000, lambda: JarvisMessageBox.warning(self, "일정·메모 파일 알림", _notice))
 
         class CustomNotifierAdapter:
             def show_toast(self, title, message, duration=10, icon_path=None):

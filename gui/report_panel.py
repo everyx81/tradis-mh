@@ -16,10 +16,10 @@ from PyQt6.QtWidgets import (
     QTextEdit, QSplitter, QScrollArea,
     QCheckBox
 )
-import json
 from PyQt6.QtCore import Qt, QDate, pyqtSignal, QTimer, QSize
 from PyQt6.QtGui import QIcon
 
+from core.safe_store import load_json, save_json, keep_copy
 from .claude_theme import C as CT
 from .claude_icons import pixmap
 from .dialogs import JarvisMessageBox
@@ -51,6 +51,8 @@ class ReportPanel(QWidget):
         self.last_mail_to = ""
         self.last_mail_cc = ""
         self._date_synced_day = None  # 보고 날짜를 오늘로 맞춘 마지막 날
+        self._keep_before_save = False  # 다 읽지 못한 파일 — 덮어쓰기 전에 복사본을 남긴다
+        self._load_notice = ""          # 화면이 처음 보일 때 한 번 알릴 문구
         
         self.init_ui()
         self._load_data()  # 저장된 데이터 로드
@@ -68,6 +70,10 @@ class ReportPanel(QWidget):
             self._date_synced_day = today
             if self.date_edit.date() != today:
                 self.date_edit.setDate(today)
+
+        if self._load_notice:
+            notice, self._load_notice = self._load_notice, ""
+            QTimer.singleShot(0, lambda: JarvisMessageBox.warning(self, "보고 데이터 알림", notice))
     
     def init_ui(self):
         """UI 초기화 - 2분할 레이아웃"""
@@ -693,20 +699,31 @@ class ReportPanel(QWidget):
         """데이터 저장 (persist)"""
         data = self._get_report_data()
         try:
-            with open(self.data_file, 'w', encoding='utf-8') as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
+            if self._keep_before_save and os.path.exists(self.data_file):
+                if not keep_copy(self.data_file, 'unread'):
+                    self.log_signal.emit("[REPORT] 저장 보류 — 기존 보고 데이터를 읽지도 보관하지도 못했습니다.")
+                    return
+            self._keep_before_save = False
+            save_json(self.data_file, data)
         except Exception as e:
             print(f"Data save failed: {e}")
+            self.log_signal.emit(f"[REPORT] 보고 데이터 저장 실패: {e}")
             
     def _load_data(self):
         """데이터 로드"""
-        if not os.path.exists(self.data_file):
+        data, status = load_json(self.data_file)
+        if status == 'restored':
+            self._load_notice = "보고 데이터가 손상되어 직전 저장본으로 되살렸습니다. 내용을 확인해 주세요."
+        elif status == 'corrupt':
+            self._load_notice = ("보고 데이터가 손상되어 읽지 못했습니다.\n"
+                                 "손상된 파일은 data 폴더에 'report_data.json.corrupt-…' 이름으로 보관했습니다.")
+        elif status == 'locked':
+            self._load_notice = "보고 데이터를 읽지 못했습니다 (다른 프로그램이 사용 중). 다시 시작해 주세요."
+            self._keep_before_save = True
+        if data is None:
             return
-            
+
         try:
-            with open(self.data_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                
             # 기본 필드
             if 'daily_count' in data: self.spin_daily_count.setValue(data['daily_count'])
             if 'daily_fee' in data: self.spin_daily_fee.setValue(data['daily_fee'])
@@ -752,6 +769,10 @@ class ReportPanel(QWidget):
             self._update_preview()
         except Exception as e:
             print(f"Data load failed: {e}")
+            # 일부만 화면에 올라온 상태 — 그대로 저장하면 나머지가 사라진다
+            self._keep_before_save = True
+            self._load_notice = ("보고 데이터를 일부만 읽었습니다.\n"
+                                 "원래 파일은 저장하기 전에 'report_data.json.unread-…' 이름으로 보관합니다.")
     
     def _get_report_data(self) -> dict:
         """현재 입력된 데이터 수집"""

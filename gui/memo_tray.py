@@ -116,8 +116,6 @@ class TrayMemoWidget(MK3MemoOnlyWidget):
 
     def __init__(self, schedule_manager=None, parent=None):
         super().__init__(schedule_manager=schedule_manager, parent=parent)
-        # 디바운스 저장이 실행되는 시점 = 저장 완료 표시
-        self.save_timer.timeout.connect(lambda: self.save_state_changed.emit("저장됨"))
         # 초기 로드 시 currentChanged 는 첫 탭에서만 발화 → 전체 칩 동기화 1회 필요
         self._sync_chips()
 
@@ -259,6 +257,11 @@ class TrayMemoWidget(MK3MemoOnlyWidget):
     def _on_text_changed(self):
         super()._on_text_changed()
         self.save_state_changed.emit("입력 중…")
+
+    def save_all_memos(self):
+        saved = super().save_all_memos()
+        self.save_state_changed.emit("저장됨" if saved else "저장 실패")
+        return saved
 
     def reload_memos(self):
         super().reload_memos()

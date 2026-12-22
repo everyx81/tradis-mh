@@ -2109,6 +2109,11 @@ class AutoRenamer:
                 for f in _all_dir_pdfs:
                     if f in af or f in uncl_files:
                         continue
+                    # 이름에 B/L 이 없고 이 카드 소속도 아닌 파일은 금액이 같다는 것만으로
+                    # 넣지 않는다 (다른 회사 서류일 수 있음). 금액만 같은 서류는 스캔 단계가
+                    # 카드의 제안 행으로 올리고, 승인하면 카드 소속(allp)이 되어 1차에서 잡힌다.
+                    if not find_id_paren(f):
+                        continue
                     # 이체증·신고서·청구서는 금액이 일치해도 병합 금지
                     # (이체증은 BL이 없어 아래 BL 필터를 통과하므로 여기서 차단 필수)
                     if is_merge_excluded_file(f):
@@ -2331,6 +2336,29 @@ class AutoRenamer:
             work_dir=dr, archive_dir=archive_dir)
         self.last_history_entry = None
 
+        from .safe_move import free_path, move_keep, same_content
+
+        def _to_archive(f):
+            """작업 폴더의 파일을 정리 폴더로. 같은 이름은 번호를 붙여 둘 다 남기고, 실패는 알린다."""
+            try:
+                saved = move_keep(os.path.join(dr, f), archive_dir)
+            except Exception as e:
+                self.log(f" -> [이동 실패] {f}: {e}")
+                self.last_failed_attached.append((f, "정리 폴더로 옮기지 못해 작업 폴더에 남아 있습니다"))
+                return False
+            merge_history.record_move(history, f, dr, archive_dir, saved_as=saved)
+            if saved != f:
+                self.log(f" -> [이름 중복] 정리 폴더에 같은 이름이 있어 {saved} 로 저장")
+            return True
+
+        def _to_backup(f):
+            """병합에 들어간 원본을 되돌리기용 백업으로. 실패는 알린다."""
+            if merge_history.backup_file(history, os.path.join(dr, f)):
+                return True
+            self.log(f" -> [백업 실패] {f}")
+            self.last_failed_attached.append((f, "사용 중이라 치우지 못해 작업 폴더에 남아 있습니다"))
+            return False
+
         # 병합 확정 = "이 파일들은 같은 건" 확정 라벨 → 회사명 별칭 학습
         # (파일 이동 전에 실행해야 OCR 캐시 검증이 가능)
         try:
@@ -2339,6 +2367,7 @@ class AutoRenamer:
         except Exception as e:
             self.log(f" -> [별칭 학습 건너뜀] {e}")
 
+        output_path = None   # 만드는 중인 병합 PDF (정리 폴더로 옮기기 전)
         try:
             if not archive_only and len(fo) >= 2:
                 import fitz
@@ -2440,6 +2469,7 @@ class AutoRenamer:
                     break  # while 루프 종료 (정상 또는 ignore)
 
                 shutil.move(output_path, os.path.join(archive_dir, final_of))
+                output_path = None
                 history['merged_file'] = final_of
 
                 # 원본 파일 정리 (실패 파일은 보존, 삭제 대신 되돌리기용 백업)
@@ -2454,41 +2484,39 @@ class AutoRenamer:
 
                     if f in failed_names or is_decl:
                         # 실패 파일 또는 신고필증 → 폴더로 보존
-                        try:
-                            shutil.move(src_path, os.path.join(archive_dir, f))
-                            merge_history.record_move(history, f, dr, archive_dir)
-                            if f in failed_names:
-                                self.log(f" -> [보존] 병합 실패 파일: {f}")
-                        except Exception:
-                            pass
+                        if _to_archive(f) and f in failed_names:
+                            self.log(f" -> [보존] 병합 실패 파일: {f}")
                     else:
-                        merge_history.backup_file(history, src_path)
+                        _to_backup(f)
 
                 # 같은 ID의 남은 PDF 추가 정리 (기존 안전망)
                 if target_id:
-                    source_files_in_folder = [f for f in os.listdir(dr) if f.lower().endswith('.pdf')]
+                    _already_failed = {n for n, _ in self.last_failed_attached}
+                    source_files_in_folder = [f for f in os.listdir(dr) if f.lower().endswith('.pdf')
+                                              and f not in _already_failed]
                     for f in source_files_in_folder:
                         if os.path.isdir(os.path.join(dr, f)) or f == final_of:
                             continue
                         c, i, d, s = parse_renamed_filename(f)
                         if i and is_similar_id(i, target_id):
                             if "신고필증" in (d or ""):
-                                try:
-                                    shutil.move(os.path.join(dr, f), os.path.join(archive_dir, f))
-                                    merge_history.record_move(history, f, dr, archive_dir)
-                                except Exception:
-                                    pass
+                                _to_archive(f)
                             else:
-                                merge_history.backup_file(history, os.path.join(dr, f))
+                                _to_backup(f)
             else:
                 # archive_only=True 또는 1개 파일: 병합 없이 원본을 폴더로 이동
-                for f in fo:
-                    if f:
-                        src = os.path.join(dr, f)
-                        dst = os.path.join(archive_dir, f)
-                        if os.path.exists(src) and not os.path.exists(dst):
-                            shutil.move(src, dst)
-                            merge_history.record_move(history, f, dr, archive_dir)
+                _moved_any = False
+                for f in dict.fromkeys(fo):   # 한 파일이 두 칸에 걸려 있어도 한 번만
+                    if not f:
+                        continue
+                    if os.path.exists(os.path.join(dr, f)):
+                        _moved_any = _to_archive(f) or _moved_any
+                    else:
+                        self.last_failed_attached.append((f, "작업 폴더에서 파일을 찾을 수 없음"))
+                if not _moved_any:
+                    self.log(" -> [중단] 옮긴 파일이 없어 폴더 정리를 멈췄습니다.")
+                    merge_history.discard_entry(history)
+                    return False
                 if archive_only:
                     self.log(f" -> [아카이브] {len(fo)}개 파일을 병합 없이 폴더로 이동")
 
@@ -2543,6 +2571,9 @@ class AutoRenamer:
                     
                     if src_path and os.path.exists(src_path):
                         dst_path = os.path.join(archive_dir, os.path.basename(src_path))
+                        if os.path.exists(dst_path) and not same_content(src_path, dst_path):
+                            dst_path = free_path(dst_path)   # 이름만 같은 다른 파일 → 둘 다 남긴다
+                            self.log(f" -> [이름 중복] {os.path.basename(dst_path)} 로 저장")
                         if not os.path.exists(dst_path):
                             # copy + remove 분리 (부분 실패 시 롤백 가능)
                             # shutil.move는 copy 성공 + unlink 실패 시 양쪽에 파일 남는 문제가 있음
@@ -2556,7 +2587,8 @@ class AutoRenamer:
                                         moved_marked.add(os.path.basename(src_path))
                                         merge_history.record_move(
                                             history, os.path.basename(src_path),
-                                            os.path.dirname(src_path), archive_dir)
+                                            os.path.dirname(src_path), archive_dir,
+                                            saved_as=os.path.basename(dst_path))
                                         marked_count += 1
                                         move_success = True
                                         break
@@ -2599,11 +2631,16 @@ class AutoRenamer:
             is_export_card = any(f and ("수출신고필증" in decl_naming.match_text(f)
                                       or "반송신고필증" in decl_naming.match_text(f)) for f in fo)
             if not is_export_card:
+                # 위에서 옮기지 못했다고 알린 파일은 다시 건드리지 않는다
+                _skip = moved_marked | {n for n, _ in self.last_failed_attached}
                 self._collect_related_items(dr, archive_dir, target_id,
-                                            exclude_names=moved_marked, history=history)
+                                            exclude_names=_skip, history=history)
 
             # 되돌리기 기록 확정
-            merge_history.save_entry(history)
+            if not merge_history.save_entry(history):
+                self.log(" -> [경고] 되돌리기 기록을 저장하지 못했습니다.")
+                self.last_failed_attached.append(
+                    ("되돌리기 기록", f"저장 실패 — 원본은 {merge_history.backup_dir_of(history)} 에 있습니다"))
             self.last_history_entry = {
                 'id': history['id'],
                 'folder_name': folder_name,
@@ -2616,11 +2653,18 @@ class AutoRenamer:
         except Exception as e:
             self.log(f"병합 실행 오류: {e}")
             print(f"병합 실행 오류: {e}")
-            # 백업했던 원본은 작업 폴더로 복귀
+            # 백업·이동했던 파일을 모두 제자리로
+            if output_path and os.path.exists(output_path):
+                try:
+                    os.remove(output_path)
+                except OSError:
+                    pass
+            self.last_failed_attached.append(("합치기 중단", f"{e} — 옮겼던 파일은 제자리로 되돌렸습니다"))
             try:
-                merge_history.discard_entry(history)
-            except Exception:
-                pass
+                for name, cur_dir in merge_history.discard_entry(history):
+                    self.last_failed_attached.append((name, f"되돌리지 못함 — 현재 위치: {cur_dir}"))
+            except Exception as e2:
+                self.log(f" -> [되돌리기 오류] {e2}")
             return False
 
 
@@ -2668,6 +2712,11 @@ class AutoRenamer:
         if not target_id:
             return
         from core import merge_history as _mh
+        from .safe_move import move_keep
+
+        def _collect_failed(name, err):
+            self.log(f" -> [수집 실패] {name}: {err}")
+            self.last_failed_attached.append((name, "정리 폴더로 옮기지 못해 원래 자리에 남아 있습니다"))
 
         tid_upper = normalize_id(target_id)
         archive_name = os.path.basename(archive_dir)
@@ -2705,13 +2754,13 @@ class AutoRenamer:
                     dst = os.path.join(archive_dir, item)
                     if not os.path.exists(dst):
                         try:
-                            shutil.move(item_path, dst)
+                            move_keep(item_path, archive_dir)
                             if history is not None:
                                 _mh.record_move(history, item, dr, archive_dir)
                             self.log(f" -> [수집] {item}")
                             collected += 1
                         except Exception as e:
-                            self.log(f" -> [수집 실패] {item}: {e}")
+                            _collect_failed(item, e)
 
             elif os.path.isdir(item_path):
                 # 다른 분할 카드의 정리 폴더는 건드리지 않는다
@@ -2735,7 +2784,11 @@ class AutoRenamer:
                             if os.path.isfile(src):
                                 dst = os.path.join(archive_dir, f)
                                 if not os.path.exists(dst):
-                                    shutil.move(src, dst)
+                                    try:
+                                        move_keep(src, archive_dir)
+                                    except Exception as e:
+                                        _collect_failed(f"{item}/{f}", e)
+                                        continue
                                     if history is not None:
                                         _mh.record_move(history, f, item_path, archive_dir)
                                     self.log(f" -> [수집] {f} (from {item}/)")
@@ -2746,7 +2799,7 @@ class AutoRenamer:
                         except OSError:
                             pass  # 폴더가 비어있지 않으면 그냥 둠
                     except Exception as e:
-                        self.log(f" -> [수집 실패] {item}/: {e}")
+                        _collect_failed(f"{item}/", e)
 
         if collected:
             self.log(f" -> [수집 완료] {collected}개 항목을 {archive_name}/ 으로 이동")

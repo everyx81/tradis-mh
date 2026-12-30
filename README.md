@@ -1,2 +1,3 @@
-# tradis-mh
-TRADIS MH 업데이트 배포용
+# TRADIS MH
+
+업데이트 파일만 올리는 곳입니다. 소스 코드는 없습니다.
